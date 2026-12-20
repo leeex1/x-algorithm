@@ -116,6 +116,12 @@ class MultiRegionKafkaConsumer:
         )
         return consumer
 
+    @property
+    def assigned_partitions(self) -> int:
+        return sum(
+            len(consumer.assignment() or ()) for consumer in self._consumers.values()
+        )
+
     async def stop(self):
         if self._region_retry_task is not None:
             self._region_retry_task.cancel()
@@ -144,7 +150,7 @@ class MultiRegionKafkaConsumer:
         max_records = max(1, num // len(consumers))
         results = await asyncio.gather(
             *[
-                consumer.getmany(timeout_ms=1000, max_records=max_records)
+                consumer.getmany(timeout_ms=250, max_records=max_records)
                 for _, consumer in consumers
             ],
             return_exceptions=True,

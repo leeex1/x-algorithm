@@ -12,9 +12,16 @@ from strato_http.queries.data_types import (
 )
 
 
+MENTION_HANDLE = re.compile(r"(?<!\w)@(\w{1,15})", re.ASCII)
+
+
 class AffiliatedBusiness(BaseModel):
     name: str | None = None
     url: str | None = None
+    badge_image_url: str | None = None
+
+
+BLUE_BADGE_SUBSCRIPTION_LEVELS = frozenset({"Premium", "PremiumPlus"})
 
 
 class User(BaseModel):
@@ -39,6 +46,19 @@ class User(BaseModel):
     urls: list[str] | None = None
     affiliated_business: AffiliatedBusiness | None = None
     recent_posts: list["Post"] | None = None
+    profile_image: "Image | None" = None
+    profile_banner: "Image | None" = None
+    blocked_count: int | None = None
+    is_suspended: bool | None = None
+
+    @property
+    def has_blue_badge(self) -> bool:
+        return self.subscription_level in BLUE_BADGE_SUBSCRIPTION_LEVELS
+
+    @property
+    def signup_country_differs_from_usage_country(self) -> bool:
+        signup, traffic = self.signup_country_code, self.tfe_top_country
+        return bool(signup and traffic and signup.upper() != traffic.upper())
 
     @classmethod
     def from_thrift_model(cls, author_metadata: t.AuthorMetadata) -> "User":
@@ -83,15 +103,34 @@ class User(BaseModel):
             affiliated_business=AffiliatedBusiness(
                 name=author_metadata.affiliatedBusinessMetadata.name,
                 url=author_metadata.affiliatedBusinessMetadata.url,
+                badge_image_url=author_metadata.affiliatedBusinessMetadata.badgeImageUrl,
             )
             if author_metadata.affiliatedBusinessMetadata
             else None,
+            profile_image=Image(url=author_metadata.profileImageUrl)
+            if getattr(author_metadata, "profileImageUrl", None)
+            else None,
+            profile_banner=Image(url=author_metadata.profileBannerImageUrl)
+            if getattr(author_metadata, "profileBannerImageUrl", None)
+            else None,
+            blocked_count=getattr(author_metadata, "blockedCount", None),
+            is_suspended=getattr(author_metadata, "isSuspended", None),
         )
+
+
+class OwnershipInfo(BaseModel):
+    userId: int | None = None
+    tweetId: int | None = None
+
+    @classmethod
+    def from_thrift_model(cls, ownership_info: t.OwnershipInfo) -> "OwnershipInfo":
+        return cls(userId=ownership_info.userId, tweetId=ownership_info.tweetId)
 
 
 class Image(BaseModel):
     id: str | None = None
     url: str | None = None
+    ownershipInfo: OwnershipInfo | None = None
     convo_image: ConvoImage | None = None
     dark_mode_image: ConvoImage | None = None
     light_mode_image: ConvoImage | None = None
@@ -99,9 +138,15 @@ class Image(BaseModel):
 
     @classmethod
     def from_thrift_model(cls, media_entity: t.MediaEntity) -> "Image":
+        ownership_info = (
+            OwnershipInfo.from_thrift_model(media_entity.ownershipInfo)
+            if getattr(media_entity, "ownershipInfo", None)
+            else None
+        )
         return cls(
             id=str(media_entity.mediaId) if media_entity.mediaId is not None else None,
             url=media_entity.url,
+            ownershipInfo=ownership_info,
             convo_image=None,
         )
 
@@ -112,7 +157,7 @@ class Image(BaseModel):
         if self.dark_mode_image:
             result.extend(
                 [
-                    f" [{idx + 1}: Dark Mode Image is also attached for reference, it might reveal some hidden data] ",
+                    f" [{idx + 1}: Dark Mode Image is also attached for reference by the system] ",
                     self.dark_mode_image,
                     " ",
                 ]
@@ -120,7 +165,7 @@ class Image(BaseModel):
         if self.light_mode_image:
             result.extend(
                 [
-                    f" [{idx + 1}: Light Mode Image is also attached for reference, it might reveal some hidden data] ",
+                    f" [{idx + 1}: Light Mode Image is also attached for reference by the system] ",
                     self.light_mode_image,
                     " ",
                 ]
@@ -128,7 +173,7 @@ class Image(BaseModel):
         if self.clahe_image:
             result.extend(
                 [
-                    f" [{idx + 1}: Contrast-Enhanced Image is also attached for reference, it might reveal some hidden data] ",
+                    f" [{idx + 1}: Contrast-Enhanced Image is also attached for reference by the system] ",
                     self.clahe_image,
                     " ",
                 ]
@@ -204,6 +249,30 @@ class VideoInfo(BaseModel):
                 return var
         return self.get_best_variant()
 
+    def get_highest_variants_within(
+        self, duration_ms: int, max_bytes: int
+    ) -> list[VideoVariant]:
+        if not self.variants:
+            return []
+        variants = sorted(
+            [v for v in self.variants if v.bitRate and v.url],
+            key=lambda v: v.bitRate or 0,
+            reverse=True,
+        )
+        fitting = [
+            v for v in variants if (v.bitRate / 8) * (duration_ms / 1000) <= max_bytes
+        ]
+        if not fitting:
+            best = self.get_best_variant()
+            return [best] if best and best.url else []
+        seen: set[str] = set()
+        deduped: list[VideoVariant] = []
+        for v in fitting:
+            if v.url and v.url not in seen:
+                seen.add(v.url)
+                deduped.append(v)
+        return deduped
+
     def get_highest_bitrate(self) -> int | None:
         if not self.variants:
             return None
@@ -211,12 +280,26 @@ class VideoInfo(BaseModel):
         return max(bitrates) if bitrates else None
 
 
+class RankingQuery(BaseModel):
+    model_config = {"frozen": True}
+
+    name: str
+    frame_instruction: str
+    positive_query: str
+    negative_query: str
+
+
 class Video(BaseModel):
     id: str | None = None
     url: str | None = None
     videoInfo: VideoInfo | None = None
     animatedGifInfo: VideoInfo | None = None
+    ownershipInfo: OwnershipInfo | None = None
     convo_video: ConvoVideo | None = None
+    crop_seconds: float | None = None
+    key_frames_ranking: RankingQuery | None = None
+    motion_reveal: bool = False
+    general_overlay: bool = False
 
     @classmethod
     def from_thrift_model(cls, media_entity: t.MediaEntity) -> "Video":
@@ -230,11 +313,17 @@ class Video(BaseModel):
             if media_entity.animatedGifInfo
             else None
         )
+        ownership_info = (
+            OwnershipInfo.from_thrift_model(media_entity.ownershipInfo)
+            if getattr(media_entity, "ownershipInfo", None)
+            else None
+        )
         return cls(
             id=str(media_entity.mediaId) if media_entity.mediaId is not None else None,
             url=media_entity.url,
             videoInfo=videoInfo,
             animatedGifInfo=animatedGifInfo,
+            ownershipInfo=ownership_info,
             convo_video=None,
         )
 
@@ -367,30 +456,47 @@ class LegacyCard(BaseModel):
         )
 
     def to_convo(self) -> list[str | ConvoImage]:
-        res: list[str | ConvoImage] = ["\n\n[Card] ", " "]
+        body: list[str | ConvoImage] = []
         if self.title:
-            res.append(f"\n\nTitle: {self.title}")
+            body.append(f"\n\n[Card Title] {self.title}")
         if self.description:
-            res.append(f"\n\nDescription: {self.description}")
+            body.append(f"\n\nDescription: {self.description}")
         if self.domain:
-            res.append(f"\n\nDomain: {self.domain}")
+            body.append(f"\n\nDomain: {self.domain}")
         if self.thumbnail_image and self.thumbnail_image.convo_image:
-            res.extend(["\n\n[Card Image] ", self.thumbnail_image.convo_image, " "])
+            body.extend(["\n\n[Card Image] ", self.thumbnail_image.convo_image, " "])
         if self.poll_cards:
-            res.append(
+            body.append(
                 "\n\nThis post includes a poll where user can vote their choices. The choices are as rendered below:"
             )
             for poll_card in self.poll_cards:
-                res.extend(poll_card.to_convo())
-        if self.grok_share_cards:
-            share_parts: list[str | ConvoImage] = []
-            for grok_share_card in self.grok_share_cards:
-                share_parts.extend(grok_share_card.to_convo())
-            if share_parts:
-                res.append(
-                    "\n\nThis post includes a shared Grok conversation. The conversation messages are as rendered below:"
-                )
-                res.extend(share_parts)
+                body.extend(poll_card.to_convo())
+        if not body:
+            return []
+        return ["\n\n[Card] ", " "] + body
+
+
+class GrokShare(BaseModel):
+    sender: str | None = None
+    message: str | None = None
+
+    @classmethod
+    def from_thrift_model(cls, metadata: t.GrokShareMetadata) -> "GrokShare":
+        sender = (
+            t.GrokShareConversationSender._VALUES_TO_NAMES.get(metadata.sender)
+            if metadata.sender is not None
+            else None
+        )
+        return cls(sender=sender, message=metadata.message)
+
+    def to_convo(self) -> list[str | ConvoImage]:
+        if not self.sender and not self.message:
+            return []
+        res: list[str | ConvoImage] = ["\n\n[Grok Share Message] ", " "]
+        if self.sender:
+            res.append(f"\n\nSender: {self.sender}")
+        if self.message:
+            res.append(f"\n\nMessage: {self.message}")
         return res
 
 
@@ -424,7 +530,7 @@ class UnifiedCard(BaseModel):
     def to_convo(self) -> list[str | ConvoImage | ConvoVideo]:
         res: list[str | ConvoImage | ConvoVideo] = ["\n\n[Card] ", " "]
         if self.title:
-            res.append(f"\n\nTitle: {self.title}")
+            res.append(f"\n\n[Card Title] {self.title}")
         if self.description:
             res.append(f"\n\nDescription: {self.description}")
         if self.url:
@@ -507,6 +613,7 @@ class BroadcastMetadata(BaseModel):
     media_key: str | None = None
     thumbnail_image: Image | None = None
     video: Video | None = None
+    crop_seconds: float | None = None
 
     @classmethod
     def from_thrift_model(
@@ -520,8 +627,8 @@ class BroadcastMetadata(BaseModel):
             else None,
         )
 
-    def to_convo(self) -> list[str | ConvoImage]:
-        res: list[str | ConvoImage] = [
+    def to_convo(self) -> list[str | ConvoImage | ConvoVideo]:
+        res: list[str | ConvoImage | ConvoVideo] = [
             "\n\nThis post has the following broadcast metadata attached:"
         ]
         if self.thumbnail_image and self.thumbnail_image.convo_image:
@@ -576,6 +683,22 @@ class ChatGroupMetadata(BaseModel):
                 "\n\nThis post has the following chat group invite metadata attached:"
             ] + res
         return res
+
+
+class SpaceMetadata(BaseModel):
+    title: str | None = None
+
+    @classmethod
+    def from_thrift_model(cls, metadata: t.SpaceMetadata) -> "SpaceMetadata":
+        return cls(title=metadata.title)
+
+    def to_convo(self) -> list[str]:
+        if not self.title:
+            return []
+        return [
+            "\n\nThis post has the following audio space card attached:",
+            f"\nAudio Space title: {self.title}",
+        ]
 
 
 class ArticleMetadata(BaseModel):
@@ -646,10 +769,13 @@ class Post(BaseModel):
     created_at: datetime | None = None
     ancestors: list["Post"] | None = None
     screenshot: Image | None = None
+    combined_view: Image | None = None
     reply: Reply | None = None
     cardsV2: list[CardV2] | None = None
+    grok_share_metadatas: list[GrokShare] | None = None
     article_metadata: ArticleMetadata | None = None
     descendants: list["Post"] | None = None
+    self_replies: list["Post"] | None = None
     user_agent: str | None = None
     app_attestation_status: str | None = None
     is_pasted: bool | None = None
@@ -657,6 +783,23 @@ class Post(BaseModel):
     safety_labels: list[str] | None = None
     list_metadata: ListMetadata | None = None
     chat_group_metadata: ChatGroupMetadata | None = None
+    space_metadata: SpaceMetadata | None = None
+    mentioned_users: list[User] | None = None
+    media_tag_mentioned_users: list[User] | None = None
+
+    @property
+    def text_mention_handles(self) -> set[str]:
+        return {h.lower() for h in MENTION_HANDLE.findall(self.full_text or "")}
+
+    @property
+    def media_tag_handles(self) -> set[str]:
+        return {
+            u.handle.lower() for u in self.media_tag_mentioned_users or [] if u.handle
+        }
+
+    @property
+    def notified_handles(self) -> set[str]:
+        return self.text_mention_handles | self.media_tag_handles
 
     def get_images(self) -> list[Image]:
         images: list[Image] = []
@@ -679,8 +822,6 @@ class Post(BaseModel):
 
     def _collect_urls(self) -> list[str]:
         urls: list[str] = list(self.urls or [])
-        if self.user and self.user.urls:
-            urls.extend(self.user.urls)
         if self.card and hasattr(self.card, "url") and self.card.url:
             urls.append(self.card.url)
         if self.cardsV2:
@@ -689,6 +830,8 @@ class Post(BaseModel):
                     for uc in cv.unified_cards:
                         if hasattr(uc, "url") and uc.url:
                             urls.append(uc.url)
+        if self.user and self.user.urls:
+            urls.extend(self.user.urls)
         return urls
 
     def extract_domains(self) -> list[str]:
@@ -698,11 +841,11 @@ class Post(BaseModel):
             except Exception:
                 return None
 
-        domains = set()
+        domains: dict[str, None] = {}
         for url in self._collect_urls():
             h = (hostname(url) or "").strip().lower()
             if h and re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", h):
-                domains.add(h)
+                domains[h] = None
         return list(domains)
 
     @classmethod
@@ -744,6 +887,12 @@ class Post(BaseModel):
             ]
         else:
             cardsV2 = None
+        if post_metadata.grokShareMetadatas:
+            grok_share_metadatas = [
+                GrokShare.from_thrift_model(m) for m in post_metadata.grokShareMetadatas
+            ]
+        else:
+            grok_share_metadatas = None
         if post_metadata.articleMetadata:
             article_metadata = ArticleMetadata.from_thrift_model(
                 post_metadata.articleMetadata
@@ -760,6 +909,12 @@ class Post(BaseModel):
             )
         else:
             chat_group_metadata = None
+        if post_metadata.spaceMetadata:
+            space_metadata = SpaceMetadata.from_thrift_model(
+                post_metadata.spaceMetadata
+            )
+        else:
+            space_metadata = None
 
         return cls(
             id=str(post_metadata.postId),
@@ -778,6 +933,7 @@ class Post(BaseModel):
             ancestors=[],
             screenshot=None,
             cardsV2=cardsV2,
+            grok_share_metadatas=grok_share_metadatas,
             article_metadata=article_metadata,
             user_agent=post_metadata.userAgent
             if hasattr(post_metadata, "userAgent")
@@ -793,6 +949,18 @@ class Post(BaseModel):
             else None,
             list_metadata=list_metadata,
             chat_group_metadata=chat_group_metadata,
+            space_metadata=space_metadata,
+            mentioned_users=[
+                User.from_thrift_model(m) for m in post_metadata.mentionedUsersMetadata
+            ]
+            if post_metadata.mentionedUsersMetadata
+            else None,
+            media_tag_mentioned_users=[
+                User.from_thrift_model(m)
+                for m in post_metadata.mediaTagMentionedUsersMetadata
+            ]
+            if post_metadata.mediaTagMentionedUsersMetadata
+            else None,
         )
 
     @classmethod

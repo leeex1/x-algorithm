@@ -163,7 +163,141 @@ fn emit_ads_dpa_cfg(classes: &[EnumClass], consts: &[ModuleConst]) {
     }
 }
 
+const TIME_GAP_INT64_MEMBER_NAMES: [&str; 2] =
+    ["requestTimeSecSeq", "latestHistoryImpressionTimeSecSeq"];
+
+fn emit_time_gap_cfg(classes: &[EnumClass]) {
+    println!("cargo:rustc-check-cfg=cfg(recsys_time_gap)");
+
+    let int64_class = classes.iter().find(|c| c.py_class_name == "Int64Feature");
+    let missing: Vec<&str> = TIME_GAP_INT64_MEMBER_NAMES
+        .into_iter()
+        .filter(|n| !int64_class.is_some_and(|c| c.members.iter().any(|m| m.py_name == *n)))
+        .collect();
+    if missing.is_empty() {
+        println!("cargo:rustc-cfg=recsys_time_gap");
+    } else if missing.len() < TIME_GAP_INT64_MEMBER_NAMES.len() {
+        panic!(
+            "feature_config.py carries a PARTIAL time-gap block: missing Int64Feature members \
+             {:?}. Ship both or neither.",
+            missing
+        );
+    }
+}
+
+const DPA_SID_CONST_NAMES: [&str; 2] = ["DPA_SID_NUM_LEVELS", "DPA_SID_CODEBOOK_SIZE"];
+const DPA_SID_INT64_MEMBER_NAMES: [&str; 6] = [
+    "dpaSidLevel0",
+    "dpaSidLevel1",
+    "dpaSidLevel2",
+    "dpaSidLevel3",
+    "dpaSidLevel4",
+    "dpaSidLevel5",
+];
+
+fn emit_dpa_sid_cfg(classes: &[EnumClass], consts: &[ModuleConst]) {
+    println!("cargo:rustc-check-cfg=cfg(recsys_dpa_sid)");
+
+    let missing_consts: Vec<&str> = DPA_SID_CONST_NAMES
+        .into_iter()
+        .filter(|n| !consts.iter().any(|c| c.py_name == *n))
+        .collect();
+    let int64_class = classes.iter().find(|c| c.py_class_name == "Int64Feature");
+    let missing_members: Vec<&str> = DPA_SID_INT64_MEMBER_NAMES
+        .into_iter()
+        .filter(|n| !int64_class.is_some_and(|c| c.members.iter().any(|m| m.py_name == *n)))
+        .collect();
+
+    let missing = missing_consts.len() + missing_members.len();
+    let total = DPA_SID_CONST_NAMES.len() + DPA_SID_INT64_MEMBER_NAMES.len();
+    if missing == 0 {
+        println!("cargo:rustc-cfg=recsys_dpa_sid");
+    } else if missing < total {
+        panic!(
+            "feature_config.py carries a PARTIAL product-SID block: missing constants {:?}, \
+             missing Int64Feature members {:?}. Ship the full block or none of it.",
+            missing_consts, missing_members
+        );
+    }
+}
+
+const NOTIFICATION_COUNT_INT64_MEMBER_NAMES: [&str; 6] = [
+    "notInterestedCountSeq",
+    "notificationSentCountSeq",
+    "notificationOpenCountSeq",
+    "notificationClickCountSeq",
+    "notificationDismissCountSeq",
+    "notificationSeeLessOftenCountSeq",
+];
+
+fn emit_notification_counts_cfg(classes: &[EnumClass]) {
+    println!("cargo:rustc-check-cfg=cfg(recsys_notification_counts)");
+
+    let int64_class = classes.iter().find(|c| c.py_class_name == "Int64Feature");
+    let missing: Vec<&str> = NOTIFICATION_COUNT_INT64_MEMBER_NAMES
+        .into_iter()
+        .filter(|n| !int64_class.is_some_and(|c| c.members.iter().any(|m| m.py_name == *n)))
+        .collect();
+    if missing.is_empty() {
+        println!("cargo:rustc-cfg=recsys_notification_counts");
+    } else if missing.len() < NOTIFICATION_COUNT_INT64_MEMBER_NAMES.len() {
+        panic!(
+            "feature_config.py carries a PARTIAL notification-count block: missing Int64Feature \
+             members {:?}. Ship the full block or none of it.",
+            missing
+        );
+    }
+}
+
+const SEARCH_CANDIDATE_CATEGORICAL_MEMBER_NAMES: [&str; 5] = [
+    "postNsfwLabelsSeq",
+    "isReplySeq",
+    "hasMediaSeq",
+    "hasVideoSeq",
+    "authorHandleExactSeq",
+];
+const SEARCH_CANDIDATE_FLOAT_MEMBER_NAMES: [&str; 1] = ["authorNameOverlapSeq"];
+const SEARCH_CANDIDATE_CONST_NAMES: [&str; 2] = ["POST_NSFW_FIRST_BIT", "POST_NSFW_NUM_BITS"];
+
+fn emit_search_candidate_features_cfg(classes: &[EnumClass], consts: &[ModuleConst]) {
+    println!("cargo:rustc-check-cfg=cfg(recsys_search_candidate_features)");
+
+    let has_member = |class_name: &str, member: &str| {
+        classes
+            .iter()
+            .any(|c| c.py_class_name == class_name && c.members.iter().any(|m| m.py_name == member))
+    };
+    let missing: Vec<&str> = SEARCH_CANDIDATE_CATEGORICAL_MEMBER_NAMES
+        .into_iter()
+        .filter(|n| !has_member("CategoricalFeature", n))
+        .chain(
+            SEARCH_CANDIDATE_FLOAT_MEMBER_NAMES
+                .into_iter()
+                .filter(|n| !has_member("FloatFeature", n)),
+        )
+        .chain(
+            SEARCH_CANDIDATE_CONST_NAMES
+                .into_iter()
+                .filter(|n| !consts.iter().any(|c| c.py_name == *n)),
+        )
+        .collect();
+
+    let total = SEARCH_CANDIDATE_CATEGORICAL_MEMBER_NAMES.len()
+        + SEARCH_CANDIDATE_FLOAT_MEMBER_NAMES.len()
+        + SEARCH_CANDIDATE_CONST_NAMES.len();
+    if missing.is_empty() {
+        println!("cargo:rustc-cfg=recsys_search_candidate_features");
+    } else if missing.len() < total {
+        panic!(
+            "feature_config.py carries a PARTIAL search-candidate-features block: missing {:?}. \
+             Ship the full block or none of it.",
+            missing
+        );
+    }
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=FEATURE_CONFIG_PY");
     let py_path = find_feature_config();
 
     println!("cargo:rerun-if-changed={}", py_path.display());
@@ -174,6 +308,10 @@ fn main() {
     let (classes, consts) = parse_feature_config(&src);
 
     emit_ads_dpa_cfg(&classes, &consts);
+    emit_time_gap_cfg(&classes);
+    emit_dpa_sid_cfg(&classes, &consts);
+    emit_notification_counts_cfg(&classes);
+    emit_search_candidate_features_cfg(&classes, &consts);
 
     let mut code = String::new();
     code.push_str("// @generated by build.rs from feature_config.py \u{2014} DO NOT EDIT\n\n");

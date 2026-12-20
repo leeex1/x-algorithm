@@ -144,9 +144,11 @@ class MediaProcessor:
         post.quoted_post = hydrated.quoted_post
         post.ancestors = hydrated.ancestors
         post.screenshot = hydrated.screenshot
+        post.combined_view = hydrated.combined_view
         post.cardsV2 = hydrated.cardsV2
         post.article_metadata = hydrated.article_metadata
         post.descendants = hydrated.descendants
+        post.self_replies = hydrated.self_replies
         post.list_metadata = hydrated.list_metadata
         post.chat_group_metadata = hydrated.chat_group_metadata
 

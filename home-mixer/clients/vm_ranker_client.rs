@@ -9,9 +9,9 @@ use tonic::{async_trait, Status};
 use xai_candidate_pipeline::component_library::clients::XdsHealthProbe;
 use xai_stats_receiver::{global_stats_receiver, HistogramBuckets};
 use xai_vm_ranker_proto::vm_ranker_service_client::VmRankerServiceClient;
-use xai_vm_ranker_proto::{RankRequest, RankResponse};
+use xai_vm_ranker_proto::{GetCarouselModelRequest, RankRequest, RankResponse};
 use xai_x_rpc::balanced_channel::{LbPolicy, LoadBalancedChannel};
-use xai_x_rpc::grpc_client::insecure_tls_config;
+use xai_x_rpc::grpc_client::{insecure_tls_config, Dscp};
 use xai_x_rpc::service_probe::KeepAlive;
 use xai_x_rpc::xds_endpoint_source::XdsEndpointSource;
 use xai_xds_client::{ServiceState, StartFrom, XdsClient};
@@ -21,6 +21,7 @@ use super::rotating_channel::RotatingChannel;
 pub const TIMEOUT_MS: u64 = 400;
 const METRIC_NAME: &str = "VMRankerClient.rank";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_RANK_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 const XDS_METRIC_NAME: &str = "VMRankerClient.xds";
 const XDS_BUILD_METRIC_NAME: &str = "VMRankerClient.xds_build";
@@ -41,14 +42,24 @@ pub enum VMRankerCluster {
     Experiment4,
     #[strum(props(host = "experiment-5.prod.fou"))]
     Experiment5,
+    #[strum(props(host = "experiment-6.prod.fou"))]
+    Experiment6,
+    #[strum(props(host = "experiment-7.prod.fou"))]
+    Experiment7,
+    #[strum(props(host = "experiment-8.prod.fou"))]
+    Experiment8,
+    #[strum(props(host = "experiment-9.prod.fou"))]
+    Experiment9,
 }
 
 impl VMRankerCluster {
+    pub fn host(&self) -> &'static str {
+        self.get_str("host")
+            .expect("every variant must have a host")
+    }
+
     pub fn endpoint(&self) -> String {
-        let host = self
-            .get_str("host")
-            .expect("every variant must have a host");
-        format!("https://xai-vm-ranker-{host}.twitter.biz:443")
+        format!("https://xai-vm-ranker-{}.twitter.biz:443", self.host())
     }
 
     pub fn xds_eds_resource(&self, authority: &str) -> String {
@@ -59,7 +70,7 @@ impl VMRankerCluster {
         let slot = parts.first().copied().unwrap_or("");
         let dc = parts.get(2).copied().unwrap_or("");
         format!(
-            "xdstp://discovery-{authority}/envoy.config.endpoint.v3.ClusterLoadAssignment/{dc}-xai-vm-ranker-{slot}.prod.prod:grpc-tls"
+            "xdstp://discovery-{authority}/envoy.config.endpoint.v3.ClusterLoadAssignment/{dc}-xai-vm-ranker-{slot}.prod.prod.xai:grpc-tls"
         )
     }
 
@@ -79,6 +90,10 @@ pub trait VMRankerClient: Send + Sync {
         cluster: VMRankerCluster,
         request: RankRequest,
     ) -> Result<RankResponse, Status>;
+
+    async fn get_carousel_model(&self, _name: &str) -> Result<Vec<u8>, Status> {
+        Err(Status::unimplemented("get_carousel_model"))
+    }
 }
 
 pub struct ProdVMRankerClient {
@@ -116,6 +131,7 @@ impl VMRankerClient for ProdVMRankerClient {
 
         let start = Instant::now();
         let result = VmRankerServiceClient::new((*channel).clone())
+            .max_decoding_message_size(MAX_RANK_RESPONSE_BYTES)
             .rank(request)
             .await
             .map(|r| r.into_inner());
@@ -125,19 +141,39 @@ impl VMRankerClient for ProdVMRankerClient {
             let cluster_label = format!("{cluster:?}");
             let result_label = if result.is_ok() { "success" } else { "failure" };
             let scope = [
-                ("cluster", cluster_label.as_str()),
+                ("vm_cluster", cluster_label.as_str()),
                 ("result", result_label),
             ];
             receiver.incr(METRIC_NAME, &scope, 1);
             receiver.observe(
                 METRIC_NAME,
-                &[("cluster", cluster_label.as_str())],
+                &[("vm_cluster", cluster_label.as_str())],
                 latency_ms,
                 HistogramBuckets::Bucket500To1000,
             );
         }
 
         result
+    }
+
+    async fn get_carousel_model(&self, name: &str) -> Result<Vec<u8>, Status> {
+        let mut last_error = Status::unavailable("no vm-ranker channels");
+        for cluster in VMRankerCluster::VARIANTS {
+            let Some(ch) = self.channels.get(cluster) else {
+                continue;
+            };
+            let request = GetCarouselModelRequest {
+                name: name.to_string(),
+            };
+            match VmRankerServiceClient::new((*ch.next()).clone())
+                .get_carousel_model(request)
+                .await
+            {
+                Ok(response) => return Ok(response.into_inner().model_json.to_vec()),
+                Err(status) => last_error = status,
+            }
+        }
+        Err(last_error)
     }
 }
 
@@ -185,6 +221,7 @@ impl XdsVMRankerClient {
                             Some(h2_initial_connection_window),
                         )
                         .socket_buffer_bytes(Some(socket_buffer_bytes))
+                        .dscp(Some(Dscp::InferenceCritical))
                         .keep_alive(KeepAlive {
                             interval: Some(Duration::from_secs(30)),
                             timeout: Some(Duration::from_secs(10)),
@@ -216,7 +253,8 @@ impl XdsVMRankerClient {
                     Ok::<_, Status>(
                         VmRankerServiceClient::new(channel)
                             .send_compressed(CompressionEncoding::Zstd)
-                            .accept_compressed(CompressionEncoding::Zstd),
+                            .accept_compressed(CompressionEncoding::Zstd)
+                            .max_decoding_message_size(MAX_RANK_RESPONSE_BYTES),
                     )
                 };
                 let outcome = tokio::time::timeout(XDS_BUILD_TIMEOUT, build).await;
@@ -267,7 +305,7 @@ impl XdsVMRankerClient {
             let cluster_label = format!("{cluster:?}");
             let result_label = if built { "built" } else { "skipped" };
             let scope = [
-                ("cluster", cluster_label.as_str()),
+                ("vm_cluster", cluster_label.as_str()),
                 ("result", result_label),
             ];
             receiver.incr(XDS_BUILD_METRIC_NAME, &scope, 1);
@@ -289,7 +327,7 @@ impl XdsVMRankerClient {
                 if let Some(receiver) = global_stats_receiver() {
                     receiver.gauge(
                         XDS_ENDPOINTS_METRIC_NAME,
-                        &[("cluster", cluster_label.as_str())],
+                        &[("vm_cluster", cluster_label.as_str())],
                         count as f64,
                     );
                 }
@@ -329,13 +367,13 @@ impl VMRankerClient for XdsVMRankerClient {
             let cluster_label = format!("{cluster:?}");
             let result_label = if result.is_ok() { "success" } else { "failure" };
             let scope = [
-                ("cluster", cluster_label.as_str()),
+                ("vm_cluster", cluster_label.as_str()),
                 ("result", result_label),
             ];
             receiver.incr(XDS_METRIC_NAME, &scope, 1);
             receiver.observe(
                 XDS_METRIC_NAME,
-                &[("cluster", cluster_label.as_str())],
+                &[("vm_cluster", cluster_label.as_str())],
                 latency_ms,
                 HistogramBuckets::Bucket500To1000,
             );
@@ -366,7 +404,7 @@ mod tests {
     fn xds_eds_resource_matches_deployed_registration() {
         assert_eq!(
             VMRankerCluster::Experiment1.xds_eds_resource("atla"),
-            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-1.prod.prod:grpc-tls"
+            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-1.prod.prod.xai:grpc-tls"
         );
     }
 
@@ -381,7 +419,7 @@ mod tests {
     fn experiment_2_eds_and_gate_name() {
         assert_eq!(
             VMRankerCluster::Experiment2.xds_eds_resource("atla"),
-            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-2.prod.prod:grpc-tls"
+            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-2.prod.prod.xai:grpc-tls"
         );
         let name = VMRankerCluster::Experiment2.gate_name();
         assert_eq!(name, "Experiment2");
@@ -392,7 +430,7 @@ mod tests {
     fn experiment_3_eds_and_gate_name() {
         assert_eq!(
             VMRankerCluster::Experiment3.xds_eds_resource("atla"),
-            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-3.prod.prod:grpc-tls"
+            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-3.prod.prod.xai:grpc-tls"
         );
         let name = VMRankerCluster::Experiment3.gate_name();
         assert_eq!(name, "Experiment3");

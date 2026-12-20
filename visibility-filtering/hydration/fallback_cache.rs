@@ -1,206 +1,250 @@
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex,
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use quick_cache::sync::{Cache, EntryAction, EntryResult};
+use quick_cache::OptionsBuilder;
+
+use crate::hydration::batch::{Hydrated, RawHydrationBatch};
+use crate::hydration::decode::author::AuthorFallbackCache;
+use crate::hydration::decode::tweet::TweetFallbackCache;
+use crate::hydration::metrics::{FallbackCacheCounts, FallbackCacheResult};
+use crate::metrics::families::FALLBACK_CACHE_ENTRIES;
+use crate::metrics::Metrics;
+
+const TARGET_ENTRIES_PER_SHARD: usize = 8_192;
+const MAX_CACHE_SHARDS: usize = 8_192;
+
+const _: () = {
+    assert!(MAX_CACHE_SHARDS.is_power_of_two());
 };
 
-use quick_cache::unsync::Cache;
-
-use crate::hydration::batch::{Hydrated, HydrationBatch};
-use crate::hydration::metrics::{record_fallback_cache_entries, record_fallback_cache_keys};
-
-const CACHE_SHARDS: usize = 64;
 const OCCUPANCY_SAMPLE_INTERVAL: u64 = 1024;
+const NO_WAIT: Option<Duration> = Some(Duration::ZERO);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FallbackCacheMode {
-    Disabled,
-    Shadow,
-    ServeStale,
+pub(crate) trait Column {
+    type Entry: Clone + Default;
+    type Value: Clone;
+    type Stored;
+    const NAME: &'static str;
+    const EVICTS_ENTRY_ON_NOT_FOUND: bool = false;
+
+    fn store(value: &Self::Value) -> Self::Stored;
+    fn read(entry: &Self::Entry) -> Option<Self::Value>;
+    fn write(entry: &mut Self::Entry, stored: Self::Stored) -> Option<Self::Stored>;
+    fn clear(entry: &mut Self::Entry) -> Option<Self::Stored>;
+    fn holds(entry: &Self::Entry) -> bool;
+    fn others_hold(_entry: &Self::Entry) -> bool {
+        false
+    }
 }
 
-impl FallbackCacheMode {
-    fn enabled(self) -> bool {
-        self != Self::Disabled
-    }
-
-    fn serves_stale(self) -> bool {
-        self == Self::ServeStale
-    }
+#[derive(Default)]
+pub(crate) struct FallbackCaches {
+    pub(crate) tweets: Option<TweetFallbackCache>,
+    pub(crate) authors: Option<AuthorFallbackCache>,
+    pub(crate) pure_core_read_through: bool,
 }
 
-#[derive(Clone)]
-struct CacheEntry<V> {
-    generation: u64,
-    value: Option<V>,
+fn cache_shards(capacity: usize) -> usize {
+    capacity
+        .div_ceil(TARGET_ENTRIES_PER_SHARD)
+        .clamp(1, MAX_CACHE_SHARDS)
+        .next_power_of_two()
 }
 
-type CacheShards<K, V> = Vec<Mutex<Cache<K, CacheEntry<V>>>>;
-
-pub(crate) struct FallbackCache<K, V> {
-    facet: &'static str,
-    mode: FallbackCacheMode,
-    shards: Option<CacheShards<K, V>>,
-    next_generation: AtomicU64,
+pub(crate) struct FallbackCache<E> {
+    cache: &'static str,
+    entries: Cache<u64, E>,
+    recorded_batches: AtomicU64,
 }
 
-impl<K, V> FallbackCache<K, V>
-where
-    K: Eq + Hash + Clone,
-    V: Clone,
-{
-    pub(crate) fn new(facet: &'static str, capacity: usize, mode: FallbackCacheMode) -> Self {
-        let shards = mode.enabled().then(|| {
-            let shard_count = CACHE_SHARDS.min(capacity.max(1));
-            let shard_capacity = capacity.div_ceil(shard_count);
-            (0..shard_count)
-                .map(|_| Mutex::new(Cache::<K, CacheEntry<V>>::new(shard_capacity)))
-                .collect()
-        });
-        Self {
-            facet,
-            mode,
-            shards,
-            next_generation: AtomicU64::new(0),
-        }
-    }
-
-    pub(crate) fn enabled(&self) -> bool {
-        self.mode.enabled()
-    }
-
-    pub(crate) fn begin_request(&self) -> u64 {
-        self.next_generation.fetch_add(1, Ordering::Relaxed)
-    }
-
-    pub(crate) fn resolve_hydration_batch(
-        &self,
-        generation: u64,
-        batch: HydrationBatch<K, V>,
-    ) -> HydrationBatch<K, V> {
-        if !self.mode.enabled() {
-            return batch;
-        }
-
-        let mut fresh = 0;
-        let mut stale = 0;
-        let mut stale_not_found = 0;
-        let mut shadow_hit = 0;
-        let mut not_found = 0;
-        let mut unavailable = 0;
-        let resolved = batch
-            .into_hydrated()
-            .into_iter()
-            .map(|(key, hydrated)| {
-                let hydrated = match hydrated {
-                    Hydrated::Found(value) => {
-                        self.write_entry(generation, &key, Some(value.clone()));
-                        fresh += 1;
-                        Hydrated::Found(value)
-                    }
-                    Hydrated::NotFound => {
-                        self.write_entry(generation, &key, None);
-                        not_found += 1;
-                        Hydrated::NotFound
-                    }
-                    Hydrated::Failed(error) => match self.cached_entry(&key) {
-                        Some(CacheEntry {
-                            value: Some(value), ..
-                        }) if self.mode.serves_stale() => {
-                            stale += 1;
-                            Hydrated::Found(value)
-                        }
-                        Some(CacheEntry { value: None, .. }) if self.mode.serves_stale() => {
-                            stale_not_found += 1;
-                            Hydrated::NotFound
-                        }
-                        Some(_) => {
-                            shadow_hit += 1;
-                            Hydrated::Failed(error)
-                        }
-                        None => {
-                            unavailable += 1;
-                            Hydrated::Failed(error)
-                        }
-                    },
-                };
-                (key, hydrated)
-            })
-            .collect();
-
-        record_fallback_cache_keys(
-            self.facet,
-            fresh,
-            stale,
-            stale_not_found,
-            shadow_hit,
-            not_found,
-            unavailable,
+impl<E: Clone + Default> FallbackCache<E> {
+    #[expect(
+        clippy::expect_used,
+        reason = "both options `build` requires are set, so it cannot fail"
+    )]
+    pub(crate) fn new(cache: &'static str, capacity: usize) -> Self {
+        let options = OptionsBuilder::new()
+            .shards(cache_shards(capacity))
+            .estimated_items_capacity(capacity)
+            .weight_capacity(u64::try_from(capacity).unwrap_or(u64::MAX))
+            .build()
+            .expect("capacity options are set");
+        let entries = Cache::with_options(
+            options,
+            Default::default(),
+            Default::default(),
+            Default::default(),
         );
-        if generation.is_multiple_of(OCCUPANCY_SAMPLE_INTERVAL) {
-            record_fallback_cache_entries(self.facet, self.entry_count());
+        entries.reserve(capacity);
+        Self {
+            cache,
+            entries,
+            recorded_batches: AtomicU64::new(0),
         }
-        HydrationBatch::from_hydrated(resolved)
     }
 
-    fn entry_count(&self) -> usize {
-        self.shards()
-            .iter()
-            .map(|shard| {
-                shard
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .len()
-            })
-            .sum()
+    pub(crate) fn get<C: Column<Entry = E>>(&self, key: u64) -> Option<C::Value> {
+        self.entries.get(&key).as_ref().and_then(C::read)
     }
 
-    fn write_entry(&self, generation: u64, key: &K, value: Option<V>) {
-        let shard = cache_shard(self.shards(), key);
-        let mut cache = shard
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cache
-            .get(key)
-            .is_some_and(|entry| entry.generation > generation)
+    pub(crate) fn resolve_hydration_batch<C: Column<Entry = E>>(
+        &self,
+        metrics: &Metrics,
+        batch: RawHydrationBatch<C::Value>,
+    ) -> RawHydrationBatch<C::Value> {
+        let mut counts = FallbackCacheCounts::default();
+        let mut resolved = batch.into_hydrated();
+        for (&key, hydrated) in &mut resolved {
+            match hydrated {
+                Hydrated::Found(value) => {
+                    counts.add(FallbackCacheResult::Fresh, Some(self.set::<C>(key, value)))
+                }
+                Hydrated::NotFound => {
+                    counts.add(FallbackCacheResult::NotFound, Some(self.clear::<C>(key)))
+                }
+                Hydrated::Partial(_) => match self.get::<C>(key) {
+                    Some(cached) => {
+                        counts.add(FallbackCacheResult::PartialStale, Some(true));
+                        *hydrated = Hydrated::Found(cached);
+                    }
+                    None => counts.add(FallbackCacheResult::Partial, Some(false)),
+                },
+                Hydrated::Failed | Hydrated::Unanswered => match self.get::<C>(key) {
+                    Some(value) => {
+                        counts.add(FallbackCacheResult::Stale, None);
+                        *hydrated = Hydrated::Found(value);
+                    }
+                    None => counts.add(FallbackCacheResult::Unavailable, None),
+                },
+            }
+        }
+
+        counts.record(metrics, self.cache, C::NAME);
+        if metrics.records()
+            && self
+                .recorded_batches
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(OCCUPANCY_SAMPLE_INTERVAL)
         {
-            return;
+            let entries = self.entries.len() as f64;
+            metrics.set(&FALLBACK_CACHE_ENTRIES, [self.cache], entries);
         }
-        cache.insert(key.clone(), CacheEntry { generation, value });
+        RawHydrationBatch::from_hydrated(resolved)
     }
 
-    fn cached_entry(&self, key: &K) -> Option<CacheEntry<V>> {
-        cache_shard(self.shards(), key)
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(key)
-            .cloned()
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a placeholder insert fails only when a concurrent write already replaced it, and that write stands"
+    )]
+    fn set<C: Column<Entry = E>>(&self, key: u64, value: &C::Value) -> bool {
+        let mut stored = Some(C::store(value));
+        let written = self.entries.entry(&key, NO_WAIT, |_, entry| {
+            EntryAction::Retain(stored.take().and_then(|stored| C::write(entry, stored)))
+        });
+        match written {
+            EntryResult::Retained(previous) => previous.is_some(),
+            EntryResult::Vacant(guard) => {
+                if let Some(stored) = stored {
+                    let mut entry = E::default();
+                    let _ = C::write(&mut entry, stored);
+                    let _ = guard.insert(entry);
+                }
+                false
+            }
+            EntryResult::Removed(..) | EntryResult::Replaced(..) | EntryResult::Timeout => false,
+        }
     }
 
-    fn shards(&self) -> &[Mutex<Cache<K, CacheEntry<V>>>] {
-        self.shards
-            .as_deref()
-            .expect("fallback cache shards unavailable while enabled")
+    fn clear<C: Column<Entry = E>>(&self, key: u64) -> bool {
+        let mut seen = None;
+        self.entries.remove_if(&key, |entry| {
+            let others_hold = C::others_hold(entry);
+            seen = Some((C::holds(entry), others_hold));
+            C::EVICTS_ENTRY_ON_NOT_FOUND || !others_hold
+        });
+        let Some((held, others_hold)) = seen else {
+            return false;
+        };
+        if !C::EVICTS_ENTRY_ON_NOT_FOUND && held && others_hold {
+            let mut cleared = None;
+            self.entries.entry(&key, NO_WAIT, |_, entry| {
+                cleared = C::clear(entry);
+                if C::others_hold(entry) {
+                    EntryAction::Retain(())
+                } else {
+                    EntryAction::Remove
+                }
+            });
+        }
+        held
     }
-}
-
-fn cache_shard<'a, K, V>(shards: &'a [Mutex<Cache<K, V>>], key: &K) -> &'a Mutex<Cache<K, V>>
-where
-    K: Eq + Hash,
-    V: Clone,
-{
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    &shards[hasher.finish() as usize % shards.len()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hydration::batch::HydrationError;
+    use crate::hydration::batch::HydrationBatch;
 
-    fn cache(mode: FallbackCacheMode) -> FallbackCache<u64, String> {
-        FallbackCache::new("test", 8, mode)
+    type Pair = (Option<String>, Option<String>);
+
+    struct Left;
+    struct Right;
+
+    impl Column for Left {
+        type Entry = Pair;
+        type Value = String;
+        type Stored = String;
+        const NAME: &'static str = "left";
+
+        fn store(value: &String) -> String {
+            value.clone()
+        }
+        fn read(entry: &Pair) -> Option<String> {
+            entry.0.clone()
+        }
+        fn write(entry: &mut Pair, stored: String) -> Option<String> {
+            entry.0.replace(stored)
+        }
+        fn clear(entry: &mut Pair) -> Option<String> {
+            entry.0.take()
+        }
+        fn holds(entry: &Pair) -> bool {
+            entry.0.is_some()
+        }
+        fn others_hold(entry: &Pair) -> bool {
+            entry.1.is_some()
+        }
+    }
+
+    impl Column for Right {
+        type Entry = Pair;
+        type Value = String;
+        type Stored = String;
+        const NAME: &'static str = "right";
+
+        fn store(value: &String) -> String {
+            value.clone()
+        }
+        fn read(entry: &Pair) -> Option<String> {
+            entry.1.clone()
+        }
+        fn write(entry: &mut Pair, stored: String) -> Option<String> {
+            entry.1.replace(stored)
+        }
+        fn clear(entry: &mut Pair) -> Option<String> {
+            entry.1.take()
+        }
+        fn holds(entry: &Pair) -> bool {
+            entry.1.is_some()
+        }
+        fn others_hold(entry: &Pair) -> bool {
+            entry.0.is_some()
+        }
+    }
+
+    fn cache() -> FallbackCache<Pair> {
+        FallbackCache::new("test", 8)
     }
 
     fn batch(
@@ -209,99 +253,229 @@ mod tests {
         HydrationBatch::from_hydrated(entries.into_iter().collect())
     }
 
+    fn found(value: &str) -> Hydrated<String> {
+        Hydrated::Found(value.to_string())
+    }
+
     fn failed() -> Hydrated<String> {
-        Hydrated::Failed(HydrationError::Timeout)
+        Hydrated::Failed
     }
 
     #[test]
-    fn recovers_only_resident_failed_keys() {
-        let cache = cache(FallbackCacheMode::ServeStale);
-        cache.resolve_hydration_batch(
-            cache.begin_request(),
-            batch([(1, Hydrated::Found("cached".to_string()))]),
-        );
+    fn a_later_value_replaces_the_cached_one() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("old"))]));
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("new"))]));
 
-        let resolved = cache.resolve_hydration_batch(
-            cache.begin_request(),
+        let failed =
+            cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
+
+        assert_eq!(failed.hydrated(&1), Some(&found("new")));
+    }
+
+    #[test]
+    fn a_partial_answer_takes_the_complete_entry_and_leaves_it() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("complete"))]));
+
+        let partial = cache.resolve_hydration_batch::<Left>(
+            &Metrics::none(),
+            batch([(1, Hydrated::Partial("partial".to_string()))]),
+        );
+        let later = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
+
+        assert_eq!(partial.hydrated(&1), Some(&found("complete")));
+        assert_eq!(later.hydrated(&1), Some(&found("complete")));
+    }
+
+    #[test]
+    fn the_first_recorded_batch_samples_the_occupancy_after_an_unrecorded_one() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("warm"))]));
+        let (metrics, recording) = Metrics::recording();
+
+        cache.resolve_hydration_batch::<Left>(&metrics, batch([(1, found("live"))]));
+
+        assert_eq!(recording.take(&FALLBACK_CACHE_ENTRIES.family).len(), 1);
+    }
+
+    #[test]
+    fn a_batch_counts_each_key_by_result_and_live_answers_by_residency() {
+        use crate::metrics::families::{FALLBACK_CACHE_KEYS, FALLBACK_CACHE_RESIDENT_KEYS};
+        let cache = cache();
+        let warm = batch([1, 2, 3, 8].map(|key| (key, found("warm"))));
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), warm);
+        let (metrics, recording) = Metrics::recording();
+
+        cache.resolve_hydration_batch::<Left>(
+            &metrics,
             batch([
-                (1, failed()),
-                (2, failed()),
-                (3, Hydrated::Found("fresh".to_string())),
+                (1, found("live")),
+                (4, found("live")),
+                (2, Hydrated::NotFound),
+                (5, Hydrated::NotFound),
+                (3, Hydrated::Partial("partial".to_string())),
+                (6, Hydrated::Partial("partial".to_string())),
+                (8, failed()),
+                (9, failed()),
             ]),
         );
 
-        assert_eq!(resolved.get(&1), Some(&"cached".to_string()));
-        assert!(matches!(resolved.hydrated(&2), Some(Hydrated::Failed(_))));
-        assert_eq!(resolved.get(&3), Some(&"fresh".to_string()));
+        let counted = |family| {
+            let mut counted: Vec<(String, f64)> = recording
+                .take(family)
+                .into_iter()
+                .map(|sample| {
+                    (
+                        sample.label("result").unwrap_or_default().to_owned(),
+                        sample.value,
+                    )
+                })
+                .collect();
+            counted.sort_by(|a, b| a.0.cmp(&b.0));
+            counted
+        };
+        let pairs = |pairs: &[(&str, f64)]| -> Vec<(String, f64)> {
+            pairs
+                .iter()
+                .map(|&(result, n)| (result.to_owned(), n))
+                .collect()
+        };
+        assert_eq!(
+            counted(&FALLBACK_CACHE_KEYS.family),
+            pairs(&[
+                ("fresh", 2.0),
+                ("not_found", 2.0),
+                ("partial", 1.0),
+                ("partial_stale", 1.0),
+                ("stale", 1.0),
+                ("unavailable", 1.0),
+            ])
+        );
+        assert_eq!(
+            counted(&FALLBACK_CACHE_RESIDENT_KEYS.family),
+            pairs(&[("absent", 3.0), ("resident", 3.0)])
+        );
     }
 
     #[test]
-    fn authoritative_not_found_invalidates_stale_value() {
-        let cache = cache(FallbackCacheMode::ServeStale);
-        cache.resolve_hydration_batch(
-            cache.begin_request(),
-            batch([(1, Hydrated::Found("cached".to_string()))]),
+    fn a_partial_answer_creates_no_entry() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(
+            &Metrics::none(),
+            batch([(1, Hydrated::Partial("partial".to_string()))]),
         );
 
-        cache.resolve_hydration_batch(cache.begin_request(), batch([(1, Hydrated::NotFound)]));
-        let failed = cache.resolve_hydration_batch(cache.begin_request(), batch([(1, failed())]));
+        let later = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
 
-        assert!(matches!(failed.hydrated(&1), Some(Hydrated::NotFound)));
+        assert_eq!(later.hydrated(&1), Some(&failed()));
     }
 
     #[test]
-    fn shadow_mode_does_not_serve_stale() {
-        let cache = cache(FallbackCacheMode::Shadow);
-        cache.resolve_hydration_batch(
-            cache.begin_request(),
-            batch([(1, Hydrated::Found("cached".to_string()))]),
+    fn each_column_serves_only_what_its_own_source_wrote() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(
+            &Metrics::none(),
+            batch([(1, found("left")), (2, found("left"))]),
+        );
+        cache.resolve_hydration_batch::<Right>(&Metrics::none(), batch([(1, found("right"))]));
+
+        let left = cache.resolve_hydration_batch::<Left>(
+            &Metrics::none(),
+            batch([(1, failed()), (2, failed())]),
+        );
+        let right = cache.resolve_hydration_batch::<Right>(
+            &Metrics::none(),
+            batch([(1, failed()), (2, failed())]),
         );
 
-        let failed = cache.resolve_hydration_batch(cache.begin_request(), batch([(1, failed())]));
-
-        assert!(matches!(failed.hydrated(&1), Some(Hydrated::Failed(_))));
+        assert_eq!(left.hydrated(&1), Some(&found("left")));
+        assert_eq!(left.hydrated(&2), Some(&found("left")));
+        assert_eq!(right.hydrated(&1), Some(&found("right")));
+        assert_eq!(right.hydrated(&2), Some(&failed()));
     }
 
     #[test]
-    fn shadow_mode_does_not_serve_cached_not_found() {
-        let cache = cache(FallbackCacheMode::Shadow);
-        cache.resolve_hydration_batch(cache.begin_request(), batch([(1, Hydrated::NotFound)]));
+    fn a_not_found_clears_only_its_own_column() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("left"))]));
+        cache.resolve_hydration_batch::<Right>(&Metrics::none(), batch([(1, found("right"))]));
 
-        let failed = cache.resolve_hydration_batch(cache.begin_request(), batch([(1, failed())]));
+        cache.resolve_hydration_batch::<Right>(&Metrics::none(), batch([(1, Hydrated::NotFound)]));
+        let left = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
+        let right =
+            cache.resolve_hydration_batch::<Right>(&Metrics::none(), batch([(1, failed())]));
 
-        assert!(matches!(failed.hydrated(&1), Some(Hydrated::Failed(_))));
+        assert_eq!(left.hydrated(&1), Some(&found("left")));
+        assert_eq!(right.hydrated(&1), Some(&failed()));
+
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, Hydrated::NotFound)]));
+        assert!(cache.entries.is_empty());
+        let left = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
+        assert_eq!(left.hydrated(&1), Some(&failed()));
+    }
+
+    struct EvictingRight;
+
+    impl Column for EvictingRight {
+        type Entry = Pair;
+        type Value = String;
+        type Stored = String;
+        const NAME: &'static str = "evicting_right";
+        const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
+
+        fn store(value: &String) -> String {
+            value.clone()
+        }
+        fn read(entry: &Pair) -> Option<String> {
+            entry.1.clone()
+        }
+        fn write(entry: &mut Pair, stored: String) -> Option<String> {
+            entry.1.replace(stored)
+        }
+        fn clear(entry: &mut Pair) -> Option<String> {
+            entry.1.take()
+        }
+        fn holds(entry: &Pair) -> bool {
+            entry.1.is_some()
+        }
+        fn others_hold(entry: &Pair) -> bool {
+            entry.0.is_some()
+        }
     }
 
     #[test]
-    fn disabled_mode_does_not_allocate_cache_shards() {
-        let cache = cache(FallbackCacheMode::Disabled);
+    fn a_not_found_on_an_evicting_column_removes_the_whole_entry() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("left"))]));
+        cache.resolve_hydration_batch::<EvictingRight>(
+            &Metrics::none(),
+            batch([(1, found("right"))]),
+        );
 
-        assert!(cache.shards.is_none());
+        cache.resolve_hydration_batch::<EvictingRight>(
+            &Metrics::none(),
+            batch([(1, Hydrated::NotFound)]),
+        );
+
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.get::<Left>(1), None);
     }
 
     #[test]
-    fn late_older_value_does_not_resurrect_newer_not_found() {
-        let cache = cache(FallbackCacheMode::ServeStale);
-        let older = cache.begin_request();
-        let newer = cache.begin_request();
+    fn cache_shards_scales_with_capacity_and_wires_into_fallback_cache() {
+        assert_eq!(cache_shards(0), 1);
+        assert_eq!(cache_shards(8_192), 1);
+        assert_eq!(cache_shards(8_193), 2);
+        assert_eq!(cache_shards(6_000_000), 1_024);
+        assert_eq!(cache_shards(16_000_000), 2_048);
+        assert_eq!(cache_shards(100_000_000), MAX_CACHE_SHARDS);
+        assert_eq!(cache_shards(usize::MAX), MAX_CACHE_SHARDS);
 
-        cache.resolve_hydration_batch(newer, batch([(1, Hydrated::NotFound)]));
-        cache.resolve_hydration_batch(older, batch([(1, Hydrated::Found("old".to_string()))]));
-
-        let failed = cache.resolve_hydration_batch(cache.begin_request(), batch([(1, failed())]));
-        assert!(matches!(failed.hydrated(&1), Some(Hydrated::NotFound)));
-    }
-
-    #[test]
-    fn late_older_not_found_does_not_suppress_newer_value() {
-        let cache = cache(FallbackCacheMode::ServeStale);
-        let older = cache.begin_request();
-        let newer = cache.begin_request();
-
-        cache.resolve_hydration_batch(newer, batch([(1, Hydrated::Found("new".to_string()))]));
-        cache.resolve_hydration_batch(older, batch([(1, Hydrated::NotFound)]));
-
-        let failed = cache.resolve_hydration_batch(cache.begin_request(), batch([(1, failed())]));
-        assert_eq!(failed.get(&1), Some(&"new".to_string()));
+        let cache: FallbackCache<Pair> = FallbackCache::new("test", 32_768);
+        assert_eq!(cache.entries.num_shards(), 4);
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("hit"))]));
+        let stale = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
+        assert_eq!(stale.hydrated(&1), Some(&found("hit")));
     }
 }

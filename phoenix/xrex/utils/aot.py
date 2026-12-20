@@ -9,6 +9,8 @@ import logging
 import os
 import pickle
 import socket
+import struct
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -22,6 +24,7 @@ import filelock
 import jax
 import numpy as np
 from jax import numpy as jnp
+from jax._src import cache_key as jax_cache_key
 from jax._src.cache_key import IgnoreCallbacks, _hash_string, _hash_xla_flags, _remove_callbacks
 from jax._src.lib import version_str as jaxlib_version_str
 from jax._src.lib import xla_client as xc
@@ -30,13 +33,14 @@ from jax.extend.backend import backend_xla_version, get_backend
 from jax.stages import Compiled, Lowered, Traced, Wrapped
 from jaxlib.mlir import ir
 
+from xrex.utils import aot_precompile_status
 from xrex.utils.profiler import read_fdo_profile
 
 logger = logging.getLogger(__name__)
 rank_logger = logging.getLogger("rank")
 
 
-AOT_CACHE_VERSION: str = "20260705"
+AOT_CACHE_VERSION: str = "20260904"
 
 
 def is_host_callbacks(obj: Any) -> bool:
@@ -59,6 +63,8 @@ class AOTInfo:
     elapsed_compile: float | None = None
     elapsed_replicate: float = 0.0
     elapsed_load: float = 0.0
+    read_by_each_rank: bool = False
+    waited_for_precompile: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -78,10 +84,8 @@ def clear_xla_dump_flags(compile_options: xc.CompileOptions | None) -> xc.Compil
     debug_opts = ebo.debug_options
 
     debug_opts.xla_dump_to = ""
-
     debug_opts.xla_dump_hlo_module_re = ""
     debug_opts.xla_dump_hlo_pass_re = ""
-
     debug_opts.xla_dump_hlo_as_text = False
     debug_opts.xla_dump_hlo_as_proto = False
 
@@ -304,6 +308,7 @@ class HashContext:
     args_info: str
     environment: str
     additional_content: str = None
+    xla_flags: str = ""
 
 
 def read_annotation_file(file_path: str) -> str:
@@ -314,10 +319,62 @@ def read_annotation_file(file_path: str) -> str:
         return f.read()
 
 
+_CUTLASS_CALL_TARGETS = ("CuteDSLRT_NvJaxCutlassCall", "CuteDSLRT_NvJaxCutlassCall_v1")
+_FATBIN_MAGIC = b"\x50\xed\x55\xba"
+_ELF_MAGIC = b"\x7fELF"
+
+
+def cutlass_module_device_digest(module_bytes: bytes) -> str:
+    data = module_bytes
+    device_blobs = []
+    if data[:4] == _ELF_MAGIC and len(data) >= 0x40:
+        try:
+            shoff = struct.unpack_from("<Q", data, 0x28)[0]
+            shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+            for i in range(shnum):
+                _, sh_type, _, _, sh_offset, sh_size = struct.unpack_from(
+                    "<IIQQQQ", data, shoff + i * shentsize
+                )
+                if sh_type == 8 or sh_size == 0:
+                    continue
+                blob = data[sh_offset : sh_offset + sh_size]
+                if _FATBIN_MAGIC in blob or _ELF_MAGIC in blob:
+                    device_blobs.append(blob)
+        except struct.error:
+            device_blobs = []
+    h = hashlib.sha256()
+    for blob in device_blobs or [data]:
+        h.update(blob)
+    return h.hexdigest()
+
+
+def _sanitize_cutlass_calls(m: ir.Module) -> ir.Module:
+    def _update(op: ir.Operation) -> ir.WalkResult:
+        if (
+            op.name == "stablehlo.custom_call"
+            and op.attributes["call_target_name"].value in _CUTLASS_CALL_TARGETS
+            and "mhlo.backend_config" in op.attributes
+        ):
+            cfg = ir.DictAttr(op.attributes["mhlo.backend_config"])
+            entries = {cfg[i].name: cfg[i].attr for i in range(len(cfg))}
+            if "module" in entries and ir.StringAttr.isinstance(entries["module"]):
+                module_bytes = ir.StringAttr(entries["module"]).value_bytes
+                entries.pop("key", None)
+                entries["module"] = ir.StringAttr.get(
+                    "device_digest:" + cutlass_module_device_digest(module_bytes)
+                )
+                op.attributes["mhlo.backend_config"] = ir.DictAttr.get(entries)
+        return ir.WalkResult.ADVANCE
+
+    m.operation.walk(_update)
+    return m
+
+
 def get_sanitized_ir_text(lowered: Lowered, add_loc: bool) -> str:
     module = lowered.compiler_ir(dialect="stablehlo")
     with module.context:
         sanitized = _remove_callbacks(module.operation.clone(), IgnoreCallbacks.ALL)
+        sanitized = _sanitize_cutlass_calls(sanitized)
         return sanitized.operation.get_asm(enable_debug_info=add_loc)
 
 
@@ -336,6 +393,17 @@ def get_environment_info() -> str:
             f"device_kinds={device_kinds}",
         ]
     )
+
+
+def hashed_xla_flags() -> list[str]:
+    flags: list[str] = []
+    for var in ("XLA_FLAGS", "LIBTPU_INIT_ARGS"):
+        value = os.getenv(var)
+        if value:
+            flags.extend(value.split())
+    flags.extend(arg for arg in sys.argv if arg.startswith("--xla"))
+    excluded = getattr(jax_cache_key, "xla_flags_to_exclude_from_cache_key", ())
+    return [flag for flag in sorted(flags) if flag.split("=")[0] not in excluded]
 
 
 def get_cache_key(lowered: Lowered, extra_info: list[str] = None, add_loc: bool = False):
@@ -376,17 +444,22 @@ def get_cache_key(lowered: Lowered, extra_info: list[str] = None, add_loc: bool 
         args_info=str(lowered.args_info),
         environment=environment,
         additional_content=additional_content,
+        xla_flags="\n".join(hashed_xla_flags()),
     )
 
 
-def _replicate(array):
+def _replicate(array, dtype=np.uint8):
     devices = np.array(jax.devices()).reshape(jax.process_count(), jax.local_device_count())
     global_mesh = jax.sharding.Mesh(devices, ("processes", "local_devices"))
     pspec = jax.sharding.PartitionSpec("processes")
     array = multihost_utils.host_local_array_to_global_array(
         jnp.expand_dims(array, axis=0), global_mesh, pspec
     )
-    return np.array(jnp.sum(array, axis=0, dtype=np.uint8))
+    return np.array(jnp.sum(array, axis=0, dtype=dtype))
+
+
+def ranks_where(flag: bool) -> int:
+    return int(_replicate(np.array([flag], dtype=np.uint32), dtype=np.uint32)[0])
 
 
 def replicate(source: np.ndarray | None = None) -> np.ndarray:
@@ -404,6 +477,24 @@ def replicate(source: np.ndarray | None = None) -> np.ndarray:
         assert source.dtype == np.uint8
         buf = source
     return _replicate(buf)
+
+
+def entry_digest(buf) -> bytes:
+    return hashlib.sha256(buf).digest()
+
+
+def read_entry(cache_path: Path, size: int, digest: bytes, timeout_s: float) -> np.ndarray | None:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            buf = np.fromfile(cache_path, dtype=np.uint8)
+        except OSError:
+            buf = None
+        if buf is not None and buf.size == size:
+            return buf if entry_digest(buf) == digest else None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.5)
 
 
 @contextmanager
@@ -457,6 +548,12 @@ def compile_or_load_all_traced(
     run_dir: Optional[str] = None,
     aot_dump: bool = False,
     devices: Sequence[xc.Device] | None = None,
+    summaries: Dict[str, Dict[str, Any]] | None = None,
+    each_rank_reads: bool = True,
+    rank_read_timeout_s: float = 5.0,
+    precompile_run: str | None = None,
+    precompile_wait_s: float = 240.0,
+    precompile_stale_s: float = 120.0,
 ) -> tuple[Dict[str, Compiled], Dict[str, Dict[str, float]]]:
     if devices is None:
         devices = []
@@ -478,6 +575,19 @@ def compile_or_load_all_traced(
 
     if rank == 0:
         aot_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def every_rank_read(this_rank_did: bool) -> bool:
+        nonlocal each_rank_reads
+        could_not = ranks_where(not this_rank_did)
+        if could_not:
+            each_rank_reads = False
+            if rank == 0:
+                logger.warning(
+                    f"{could_not} of {jax.process_count()} ranks could not read an AOT entry "
+                    f"from {aot_cache_dir} themselves, so rank 0 broadcasts the entries. A "
+                    "cache directory every rank's node mounts saves that broadcast."
+                )
+        return not could_not
 
     def _compile_or_load(name, traced_with_options, metrics: Dict[str, Dict[str, float]]):
         profile = read_fdo_profile(name, fdo_profile_dir)
@@ -524,6 +634,8 @@ def compile_or_load_all_traced(
                     f.write(hash_context.environment)
                     f.write("\n==== Additional Content ====\n\n")
                     f.write(hash_context.additional_content or "")
+                    f.write("\n==== XLA Flags ====\n\n")
+                    f.write(hash_context.xla_flags)
                     f.write("\n==== END ====\n")
 
         aot_info: AOTInfo | None = None
@@ -532,6 +644,16 @@ def compile_or_load_all_traced(
             cache_key_buf = np.frombuffer(cache_key.encode("utf-8"), dtype=np.uint8)
             replicate(source=cache_key_buf)
 
+            waited_for_precompile = 0.0
+            if precompile_run and precompile_wait_s > 0 and not cache_path.is_file():
+                waited_for_precompile = aot_precompile_status.wait(
+                    aot_cache_dir,
+                    precompile_run,
+                    name,
+                    cache_path,
+                    wait_s=precompile_wait_s,
+                    stale_s=precompile_stale_s,
+                )
             is_hit = cache_path.is_file()
 
             if not is_hit:
@@ -542,6 +664,8 @@ def compile_or_load_all_traced(
                         compiled = None
                     else:
                         logger.info(f"Compiling executable {name} on {socket.gethostname()}.")
+                        if summaries is not None:
+                            summaries[name] = {"cache_key": cache_key, "compiling": True}
                         compiler_options = {
                             "fdo_profile": None if not profile else profile.encode("utf-8"),
                             "xla_dump_to": str(dump_hlo_dir),
@@ -579,16 +703,23 @@ def compile_or_load_all_traced(
                     except Exception:
                         pass
 
-            buf = np.memmap(cache_path, mode="r")
-
             s = time.perf_counter()
-            buf = replicate(source=buf)
+            buf = np.fromfile(cache_path, dtype=np.uint8)
+            read_by_each_rank = each_rank_reads
+            if each_rank_reads:
+                announced = struct.pack("<Q", buf.size) + entry_digest(buf)
+                replicate(source=np.frombuffer(announced, dtype=np.uint8))
+                read_by_each_rank = every_rank_read(True)
+            if not read_by_each_rank:
+                buf = replicate(source=buf)
             elapsed = time.perf_counter() - s
             aot_info = AOTInfo(
                 cache_hit=is_hit,
                 buffer_size=buf.size,
                 elapsed_replicate=elapsed,
                 elapsed_compile=elapsed_compile,
+                read_by_each_rank=read_by_each_rank,
+                waited_for_precompile=waited_for_precompile,
             )
         else:
             other_key = replicate()
@@ -597,7 +728,15 @@ def compile_or_load_all_traced(
                 f"AOT cache key mismatch within JAX runtime: rank #0 had {cache_key}, while other rank has {other_key}"
             )
 
-            buf = replicate()
+            buf = None
+            if each_rank_reads:
+                announced = replicate().tobytes()
+                (size,) = struct.unpack("<Q", announced[:8])
+                buf = read_entry(cache_path, size, announced[8:], rank_read_timeout_s)
+                if not every_rank_read(buf is not None):
+                    buf = None
+            if buf is None:
+                buf = replicate()
 
         try:
             s = time.perf_counter()
@@ -636,11 +775,22 @@ def compile_or_load_all_traced(
             aot_info.elapsed_load = elapsed
             aot_summary["cache_hit"] = aot_info.cache_hit
             aot_summary["size"] = aot_info.buffer_size
+            aot_summary["read_by_each_rank"] = aot_info.read_by_each_rank
+            if aot_info.waited_for_precompile:
+                aot_summary["waited_for_precompile"] = format_secs(aot_info.waited_for_precompile)
             aot_summary["replicate_time"] = format_secs(aot_info.elapsed_replicate)
             aot_summary["load_time"] = format_secs(aot_info.elapsed_load)
             aot_summary["compile_time"] = (
                 None if not aot_info.elapsed_compile else format_secs(aot_info.elapsed_compile)
             )
+            if summaries is not None:
+                summaries[name] = {
+                    "cache_key": cache_key,
+                    "cache_hit": aot_info.cache_hit,
+                    "compile_seconds": aot_info.elapsed_compile,
+                    "load_seconds": aot_info.elapsed_load,
+                    "bytes": int(aot_info.buffer_size),
+                }
 
         rank_logger.info(
             f"Memory usage of executable {name}: {', '.join(f'{k}: {v}' for k, v in aot_summary.items())}"
@@ -664,6 +814,8 @@ class JittedOrCompiled(Wrapped):
     __slots__: tuple[str, ...] = ("jitted", "fun_name")
 
     def __init__(self, jitted, name=None):
+        if name is None and isinstance(jitted, Wrapped):
+            name = getattr(jitted._fun, "__name__", str(jitted._fun))
         self.fun_name = name
         self.jitted = jitted
 
@@ -678,11 +830,9 @@ class JittedOrCompiled(Wrapped):
         return self.jitted.trace(*args, **kwargs)
 
     def name(self):
-        if self.fun_name is not None:
-            return self.fun_name
-        if isinstance(self.jitted, Wrapped):
-            return getattr(self.jitted._fun, "__name__", str(self.jitted._fun))
-        raise TypeError(f"Unsupported type: {type(self.jitted)}.")
+        if self.fun_name is None:
+            raise TypeError(f"Unsupported type: {type(self.jitted)}.")
+        return self.fun_name
 
     def __call__(self, *args, **kwargs):
         return self.jitted(*args, **kwargs)

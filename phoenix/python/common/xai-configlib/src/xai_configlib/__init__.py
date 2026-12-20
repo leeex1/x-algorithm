@@ -4,6 +4,7 @@ import base64
 import dataclasses
 import datetime
 import enum
+import functools
 import importlib
 import inspect
 import json
@@ -237,6 +238,8 @@ def from_dict(
                     init_values[k] = base64.b64decode(v.encode("utf-8"))
                 elif is_datetime(vtype):
                     init_values[k] = datetime.datetime.fromisoformat(v)
+                elif is_class_ref(vtype):
+                    init_values[k] = _coerce_class_ref(v, f"{cls_name}.{k}")
                 else:
                     coerced = _coerce_enums_from_hint(vtype, v)
                     if coerced is not v:
@@ -288,20 +291,21 @@ def to_dict(obj: Any, container: str = "???") -> Any:
     return obj
 
 
-def resolve_type_hints(dcls: Any) -> dict[str, Type[Any]]:
-    if isinstance(dcls, Config):
-        resolved_hints = type(dcls).get_type_hints()
-    elif isinstance(dcls, type):
-        if dataclasses.is_dataclass(dcls):
-            resolved_hints = get_type_hints(dcls)
-            field_names = [field.name for field in dataclasses.fields(dcls)]
-            return {name: resolved_hints[name] for name in field_names}
-        else:
-            return {}
+@functools.cache
+def _resolve_type_hints(cls: type) -> dict[str, Type[Any]]:
+    if issubclass(cls, Config):
+        resolved_hints = cls.get_type_hints()
+    elif dataclasses.is_dataclass(cls):
+        resolved_hints = get_type_hints(cls)
     else:
-        resolved_hints = get_type_hints(type(dcls))
-    field_names = [field.name for field in dataclasses.fields(dcls)]
-    return {name: resolved_hints[name] for name in field_names}
+        return {}
+    return {field.name: resolved_hints[field.name] for field in dataclasses.fields(cls)}
+
+
+def resolve_type_hints(dcls: Any) -> dict[str, Type[Any]]:
+    if isinstance(dcls, type):
+        return _resolve_type_hints(dcls)
+    return _resolve_type_hints(type(dcls))
 
 
 def replace_cli_subs(
@@ -381,6 +385,8 @@ def replace_recursive(
                 elif dataclasses.is_dataclass(item):
                     new_item = replace_recursive(item, item_path, key_path, value, used)
                     new_dict[k] = new_item
+                elif isinstance(item, dict):
+                    new_dict[k] = _replace_in_nested_dict(item, item_path, key_path, value, used)
                 else:
                     new_dict[k] = item
             if attr != new_dict:
@@ -394,6 +400,27 @@ def replace_recursive(
                 new_dcls = dataclasses.replace(new_dcls, **{name: cast_type(ty, value)})
             used.append(path)
     return new_dcls
+
+
+def _replace_in_nested_dict(
+    mapping: dict[object, object],
+    current_path: tuple[str, ...],
+    key_path: tuple[str, ...],
+    value: str,
+    used: list[tuple[str, ...]],
+) -> dict[object, object]:
+    new_mapping: dict[object, object] = {}
+    for k, item in mapping.items():
+        item_path = current_path + (str(k),)
+        if item_path[-len(key_path) :] == key_path:
+            is_scalar = isinstance(item, (bool, int, float))
+            new_mapping[k] = cast_type(type(item), value) if is_scalar else value
+            used.append(item_path)
+        elif isinstance(item, dict):
+            new_mapping[k] = _replace_in_nested_dict(item, item_path, key_path, value, used)
+        else:
+            new_mapping[k] = item
+    return new_mapping
 
 
 def cast_type(ty: Type[Any], val: str):
@@ -419,6 +446,8 @@ def cast_type(ty: Type[Any], val: str):
             return ()
         vals = val.split(",")
         tys = get_args(ty)
+        if len(tys) == 2 and tys[1] is Ellipsis:
+            return tuple(cast_type(tys[0], v) for v in vals)
         if len(vals) != len(tys):
             raise TypeError(f"Tuple {ty} has different number of arguments from given value {vals}")
         return tuple(cast_type(a_ty, v) for a_ty, v in zip(tys, vals))
@@ -508,6 +537,11 @@ def is_datetime(ty) -> bool:
     )
 
 
+def is_class_ref(ty) -> bool:
+    inner = _unwrap_optional(ty)
+    return inner is type or get_origin(inner) is type
+
+
 def _unwrap_optional(ty: Any) -> Any:
     if is_optional(ty):
         non_none = [a for a in get_args(ty) if a is not type(None)]
@@ -523,6 +557,22 @@ def _coerce_enum_value(enum_cls: enum.EnumMeta, value: Any) -> Any:
         return enum_cls(value)
     except (ValueError, TypeError):
         return enum_cls[value]
+
+
+def _coerce_class_ref(value: Any, where: str) -> Any:
+    if not isinstance(value, str):
+        return value
+    parts = value.split(".")
+    for split in range(len(parts) - 1, 0, -1):
+        try:
+            obj: Any = importlib.import_module(".".join(parts[:split]))
+        except ImportError:
+            continue
+        for attr in parts[split:]:
+            obj = getattr(obj, attr, None)
+        if isinstance(obj, type):
+            return obj
+    raise ValueError(f"{where}: cannot import class {value!r} (a local class cannot round-trip)")
 
 
 def _coerce_enums_from_hint(vtype: Any, value: Any) -> Any:

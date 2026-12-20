@@ -73,6 +73,8 @@ impl RankedFollowingFeedServer {
             None,
             request_type,
             request_id,
+            false,
+            false,
         );
 
         xai_urt_thrift::serialize_binary(&timeline_response)

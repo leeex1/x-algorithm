@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-08-12T04:09:22Z
+// mirrored from config feature-switch defaults; last sync 2026-12-17T16:00:32Z
 use xai_feature_switches::param;
 
 param!(
@@ -13,6 +13,18 @@ param!(
     "rust_home_mixer_enable_phoenix_source",
     true
 );
+param!(
+    PhoenixColdStartMaxResults,
+    u32,
+    "rust_home_mixer_phoenix_cold_start_max_results",
+    200
+);
+param!(
+    PhoenixRetrievalDatasetTopK,
+    String,
+    "rust_home_mixer_phoenix_retrieval_dataset_top_k",
+    ""
+);
 
 param!(
     ThunderMaxResults,
@@ -25,12 +37,6 @@ param!(
     String,
     "rust_home_mixer_thunder_algorithm",
     "default"
-);
-param!(
-    ThunderClusterId,
-    String,
-    "rust_home_mixer_thunder_cluster_id",
-    "amp"
 );
 param!(
     TweetMixerMaxResults,
@@ -65,6 +71,18 @@ param!(
     "Experiment1Fou"
 );
 param!(
+    EnablePhoenixOonReplies,
+    bool,
+    "rust_home_mixer_enable_phoenix_oon_replies",
+    false
+);
+param!(
+    PhoenixOonRepliesRootOnly,
+    bool,
+    "rust_home_mixer_phoenix_oon_replies_root_only",
+    false
+);
+param!(
     ShadowTrafficPhoenixClustersList,
     Vec<String>,
     "rust_home_mixer_shadow_traffic_phoenix_clusters_list",
@@ -80,7 +98,37 @@ param!(
     ShadowTrafficPhoenixClusterRates,
     Vec<String>,
     "rust_home_mixer_shadow_traffic_phoenix_cluster_rates",
-    vec!["Experiment6Fou:1.5".to_string()]
+    vec![
+        "Experiment12Fou:0.3".to_string(),
+        "Experiment18Fou:0.3".to_string(),
+        "Experiment19Fou:0".to_string(),
+        "Experiment9Fou:0".to_string(),
+        "Experiment22Fou:0.3".to_string(),
+        "Experiment23Fou:0.3".to_string(),
+        "Experiment24Fou:0.3".to_string(),
+        "Experiment25Fou:0.3".to_string(),
+        "Experiment26Fou:0.3".to_string(),
+        "Experiment27Fou:0".to_string(),
+        "Experiment28Fou:0.3".to_string(),
+        "Experiment29Fou:0.3".to_string(),
+        "Experiment8Memy04:0.3".to_string(),
+        "Experiment9Memy04:0.3".to_string(),
+        "Experiment21Fou:0.3".to_string(),
+        "Experiment4Fou:0".to_string(),
+        "Experiment13Fou:0".to_string()
+    ]
+);
+param!(
+    ShadowTrafficPhoenixClusterAggregationTypes,
+    Vec<String>,
+    "rust_home_mixer_shadow_traffic_phoenix_cluster_aggregation_types",
+    vec!["Experiment16Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION".to_string()]
+);
+param!(
+    ShadowTrafficPhoenixClusterFollowedUsersSizes,
+    Vec<String>,
+    "rust_home_mixer_shadow_traffic_phoenix_cluster_followed_users_sizes",
+    vec!["Experiment7Fou:768".to_string()]
 );
 param!(
     ShadowTrafficDefaultPercent,
@@ -92,6 +140,30 @@ param!(
     EnablePhoenixRetrievalStatsExperimentBucket,
     bool,
     "rust_home_mixer_enable_phoenix_retrieval_stats_experiment_bucket",
+    false
+);
+param!(
+    EnablePhoenixScoreStatsExperimentBucket,
+    bool,
+    "rust_home_mixer_enable_phoenix_score_stats_experiment_bucket",
+    false
+);
+param!(
+    RetrievalCandidatesKafkaSamplePercent,
+    f64,
+    "rust_home_mixer_retrieval_candidates_kafka_sample_percent",
+    5.0
+);
+param!(
+    RetrievalCandidatesKafkaMaxCandidates,
+    u32,
+    "rust_home_mixer_retrieval_candidates_kafka_max_candidates",
+    100000
+);
+param!(
+    EnableResponseDiversityStatsExperimentBucket,
+    bool,
+    "rust_home_mixer_enable_response_diversity_stats_experiment_bucket",
     false
 );
 param!(
@@ -116,19 +188,19 @@ param!(
     UserActionsClusterId,
     String,
     "rust_home_mixer_user_actions_cluster_id",
-    "Fou"
+    ""
 );
 param!(
     PhoenixAggregationType,
     String,
     "rust_home_mixer_phoenix_aggregation_type",
-    "DENSE_WITH_SHORT_DWELL"
+    "DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED"
 );
 param!(
     PhoenixRetrievalAggregationType,
     String,
     "rust_home_mixer_phoenix_retrieval_aggregation_type",
-    "DENSE_WITH_SHORT_DWELL"
+    "DENSE_WITH_LONG_DWELL"
 );
 
 param!(
@@ -153,12 +225,18 @@ param!(
     PhoenixRetrievalMOEInferenceClusterId,
     String,
     "rust_home_mixer_phoenix_retrieval_moe_inference_cluster_id",
-    "Experiment1Fou"
+    "Experiment2Memy04"
 );
 param!(
     PhoenixMOEMaxResults,
     u32,
     "rust_home_mixer_phoenix_moe_max_results",
+    0
+);
+param!(
+    PhoenixMoeColdStartMaxResults,
+    u32,
+    "rust_home_mixer_phoenix_moe_cold_start_max_results",
     200
 );
 param!(
@@ -177,6 +255,24 @@ param!(
     AuthorIsTreatment,
     bool,
     "rust_home_mixer_author_is_treatment",
+    false
+);
+param!(
+    ViewerZeroFavCodivertIsTreatment,
+    bool,
+    "rust_home_mixer_viewer_zero_fav_codivert_is_treatment",
+    false
+);
+param!(
+    AuthorZeroFavCodivertIsTreatment,
+    bool,
+    "rust_home_mixer_author_zero_fav_codivert_is_treatment",
+    false
+);
+param!(
+    AuthorZeroFavCodivertIsControl,
+    bool,
+    "rust_home_mixer_author_zero_fav_codivert_is_control",
     false
 );
 
@@ -199,10 +295,24 @@ param!(
     0
 );
 param!(
-    EnablePhoenixRetrievalFallback,
+    PhoenixXdsRetrievalUncompressedClustersList,
+    Vec<String>,
+    "rust_home_mixer_phoenix_xds_retrieval_uncompressed_clusters_list",
+    vec![]
+);
+
+param!(
+    PhoenixRetrievalExcludeSeenPosts,
     bool,
-    "rust_home_mixer_phoenix_retrieval_enable_fallback",
+    "rust_home_mixer_phoenix_retrieval_exclude_seen_posts",
     false
+);
+
+param!(
+    RetrievalValueModelWeights,
+    String,
+    "rust_home_mixer_retrieval_value_model_weights",
+    ""
 );
 
 param!(
@@ -220,66 +330,175 @@ param!(
 
 param!(EnableRanking, bool, "rust_home_mixer_enable_ranking", true);
 param!(
-    EnableAuthorDiversity,
-    bool,
-    "rust_home_mixer_enable_author_diversity",
-    true
-);
-param!(
-    AuthorDiversityDecay,
-    f64,
-    "rust_home_mixer_author_diversity_decay",
-    0.5
-);
-param!(
-    AuthorDiversityFloor,
-    f64,
-    "rust_home_mixer_author_diversity_floor",
-    0.25
-);
-param!(
     LogSlateContext,
     bool,
     "rust_home_mixer_log_slate_context",
     false
 );
+param!(RerankerHeadTag, i64, "rust_home_mixer_reranker_head_tag", 0);
 param!(
-    OonWeightFactor,
-    f64,
-    "rust_home_mixer_oon_weight_factor",
-    0.75
-);
-
-param!(
-    EnableMpnScoring,
+    EnableHomeExcursionScores,
     bool,
-    "rust_home_mixer_enable_mpn_scoring",
-    false
-);
-
-param!(
-    EnableOonRescoreForInNetworkRepliesRetweets,
-    bool,
-    "rust_home_mixer_enable_oon_rescore_for_in_network_replies_retweets",
+    "rust_home_mixer_enable_home_excursion_scores",
     true
 );
 param!(
-    TopicOonWeightFactor,
-    f64,
-    "rust_home_mixer_topic_oon_weight_factor",
-    0.5
+    VMRankerContinuousIndices,
+    Vec<u64>,
+    "rust_home_mixer_vm_ranker_continuous_indices",
+    vec![]
 );
 param!(
-    NewUserAgeThresholdSecs,
+    EnablePageLogging,
+    bool,
+    "rust_home_mixer_enable_page_logging",
+    true
+);
+param!(
+    PageLogTtlSeconds,
     u64,
-    "rust_home_mixer_new_user_age_threshold_secs",
+    "rust_home_mixer_page_log_ttl_seconds",
+    3600
+);
+param!(
+    EnablePageDecodeRerank,
+    bool,
+    "rust_home_mixer_enable_page_decode_rerank",
+    false
+);
+param!(
+    EnableRankerVmRank,
+    bool,
+    "rust_home_mixer_enable_ranker_vm_rank",
+    false
+);
+param!(
+    EnableCachedCritic,
+    bool,
+    "rust_home_mixer_enable_cached_critic",
+    false
+);
+param!(
+    CachedCriticTopK,
+    usize,
+    "rust_home_mixer_cached_critic_top_k",
+    300
+);
+param!(PageDecodeEta, f64, "rust_home_mixer_page_decode_eta", 0.0);
+param!(
+    PageDecodePriorTau,
+    f64,
+    "rust_home_mixer_page_decode_prior_tau",
+    0.2
+);
+param!(
+    PageDecodePoolN,
+    u32,
+    "rust_home_mixer_page_decode_pool_n",
+    200
+);
+param!(
+    PageDecodeSteps,
+    u32,
+    "rust_home_mixer_page_decode_steps",
+    64
+);
+param!(
+    PageDecodeTemperature,
+    f64,
+    "rust_home_mixer_page_decode_temperature",
+    0.0
+);
+param!(
+    PageDecodeRewardHead,
+    u32,
+    "rust_home_mixer_page_decode_reward_head",
     0
+);
+param!(
+    EnablePageRlExploration,
+    bool,
+    "rust_home_mixer_enable_page_rl_exploration",
+    false
+);
+param!(
+    PageRlExplorationTemperature,
+    f64,
+    "rust_home_mixer_page_rl_exploration_temperature",
+    0.2
+);
+param!(
+    PageRlExplorationTopK,
+    usize,
+    "rust_home_mixer_page_rl_exploration_top_k",
+    64
+);
+param!(
+    VMRankerSendPostTopics,
+    bool,
+    "rust_home_mixer_vm_ranker_send_post_topics",
+    false
+);
+param!(
+    PostTopicsMaxCandidates,
+    usize,
+    "rust_home_mixer_post_topics_max_candidates",
+    200
+);
+param!(
+    PostTopicsTimeoutMs,
+    u64,
+    "rust_home_mixer_post_topics_timeout_ms",
+    80
+);
+param!(
+    RecentViewsRows,
+    usize,
+    "rust_home_mixer_recent_views_rows",
+    64
+);
+param!(
+    RecentViewsSequenceLength,
+    u32,
+    "rust_home_mixer_recent_views_sequence_length",
+    256
 );
 
 // These weights reflect a combination of how much an action is
 // valued in ranking and typical propensities of these actions
 // across the X network (e.g. negative feedback is overall rare).
-param!(FavoriteWeight, f64, "rust_home_mixer_favorite_weight", 0.5);
+
+// Each weight multiplies the *predicted* probability of that
+// action (P(favorite), P(repost), …) or a continuous value e.g.
+// watch time -- the weights do not multiply raw engagement counts.
+// One common misinterpretation is that you can read these weight
+// ratios as count equivalences, e.g. the incorrect statement that
+// "one report cancels 468 likes" -- this is incorrect because the
+// weights apply to the predicted probabilities rather than raw counts.
+
+// And the baseline probability of a Report is more than 1000x lower
+// than a Like, so it’s weighted more to allow the prediction to affect
+// the final ranking at all.
+
+// Related to the above is a misunderstanding that bad actors engaging
+// in mass blocking/reporting will significantly suppress reach. There
+// are multiple things inhibiting this:
+// 1. It’s predicting your likelihood of the action, not summing up
+// raw weights on counts. Also, recommendations are personalized, so
+// reports from bad actors will primarily affect recommendations for
+// users who are similar to the bad actors, rather than having the same
+// effect on the post's ranking to everyone.
+// 2. For an account to count in the algorithms recommendation system,
+// it must take place on a post served in Home Timeline. Directly
+// navigating to a post (i.e., coordinating via groupchat) has no
+// ranking impact. And users cannot manufacture a post to show up in
+// their Timeline in any consistently reproducible way.
+param!(
+    FavoriteWeight,
+    f64,
+    "rust_home_mixer_favorite_weight",
+    0.708
+);
 param!(ReplyWeight, f64, "rust_home_mixer_reply_weight", 5.0);
 param!(
     BidirectionalFollowReplyWeightBoost,
@@ -304,9 +523,9 @@ param!(
     VideoOpenWeight,
     f64,
     "rust_home_mixer_video_open_weight",
-    0.05
+    0.0
 );
-param!(ClickWeight, f64, "rust_home_mixer_click_weight", 0.4);
+param!(ClickWeight, f64, "rust_home_mixer_click_weight", 0.274);
 param!(OpenLinkWeight, f64, "rust_home_mixer_open_link_weight", 0.2);
 param!(
     ProfileClickWeight,
@@ -314,8 +533,8 @@ param!(
     "rust_home_mixer_profile_click_weight",
     0.0
 );
-param!(VqvWeight, f64, "rust_home_mixer_vqv_weight", 0.05);
-param!(ShareWeight, f64, "rust_home_mixer_share_weight", 2.0);
+param!(VqvWeight, f64, "rust_home_mixer_vqv_weight", 0.0);
+param!(ShareWeight, f64, "rust_home_mixer_share_weight", 2.118);
 param!(
     ShareViaDmWeight,
     f64,
@@ -328,8 +547,8 @@ param!(
     "rust_home_mixer_share_via_copy_link_weight",
     20.0
 );
-param!(DwellWeight, f64, "rust_home_mixer_dwell_weight", 0.0);
-param!(QuoteWeight, f64, "rust_home_mixer_quote_weight", 5.0);
+param!(DwellWeight, f64, "rust_home_mixer_dwell_weight", 0.05);
+param!(QuoteWeight, f64, "rust_home_mixer_quote_weight", 7.0);
 param!(
     QuotedClickWeight,
     f64,
@@ -355,77 +574,41 @@ param!(
     0.02
 );
 param!(
-    EnableMultiplicativePostUnexplored,
-    bool,
-    "rust_home_mixer_enable_multiplicative_post_unexplored",
-    false
+    PostVideoWeight,
+    f64,
+    "rust_home_mixer_post_video_weight",
+    25.0
 );
 param!(
-    MultiplicativePostUnexploredAlpha,
+    GrokAnalyzeWeight,
     f64,
-    "rust_home_mixer_multiplicative_post_unexplored_alpha",
+    "rust_home_mixer_grok_analyze_weight",
     0.0
 );
 param!(
-    PostUnexploredWeightInNetworkOnly,
-    bool,
-    "rust_home_mixer_post_unexplored_weight_in_network_only",
-    true
+    CompletionWeight,
+    f64,
+    "rust_home_mixer_completion_weight",
+    0.0
 );
 param!(
     ContDwellTimeWeight,
     f64,
     "rust_home_mixer_cont_dwell_time_weight",
-    0.004
+    0.0075
 );
 param!(
     ContClickDwellTimeWeight,
     f64,
     "rust_home_mixer_cont_click_dwell_time_weight",
-    0.0
-);
-param!(
-    EnableClickDwellLowFavRatePenalty,
-    bool,
-    "rust_home_mixer_enable_click_dwell_low_fav_rate_penalty",
-    false
-);
-param!(
-    ClickDwellLowFavRatePenaltyBaseline,
-    f64,
-    "rust_home_mixer_click_dwell_low_fav_rate_penalty_baseline",
-    0.01
-);
-param!(
-    ClickDwellLowFavRatePenaltyAlpha,
-    f64,
-    "rust_home_mixer_click_dwell_low_fav_rate_penalty_alpha",
-    0.5
-);
-param!(
-    ClickDwellLowFavRatePenaltyFloor,
-    f64,
-    "rust_home_mixer_click_dwell_low_fav_rate_penalty_floor",
-    0.01
-);
-param!(
-    ClickDwellLowFavRatePenaltyCap,
-    f64,
-    "rust_home_mixer_click_dwell_low_fav_rate_penalty_cap",
-    1.0
-);
-param!(
-    ContActiveSecs5mResidualNormWeight,
-    f64,
-    "rust_home_mixer_cont_active_secs_5m_residual_norm_weight",
-    0.0
+    0.385
 );
 
 param!(
     NotInterestedWeight,
     f64,
     "rust_home_mixer_not_interested_weight",
-    -43.2
+    -61.8
 );
 param!(
     BlockAuthorWeight,
@@ -446,7 +629,18 @@ param!(
     "rust_home_mixer_not_dwelled_weight",
     -0.02
 );
-
+param!(
+    NotDwelledPowerExponent,
+    f64,
+    "rust_home_mixer_not_dwelled_power_exponent",
+    0.0
+);
+param!(
+    NotDwelledPowerOffset,
+    f64,
+    "rust_home_mixer_not_dwelled_power_offset",
+    0.0
+);
 param!(
     ValueModelMode,
     String,
@@ -454,105 +648,9 @@ param!(
     "weighted"
 );
 param!(
-    DwellRegretTemperature,
+    MultiplicativeVmEngageBias,
     f64,
-    "rust_home_mixer_dwell_regret_temperature",
-    10.0
-);
-param!(
-    DwellRegretDwellFloor,
-    f64,
-    "rust_home_mixer_dwell_regret_dwell_floor",
-    1.0
-);
-param!(
-    DwellRegretAlphaFavorite,
-    f64,
-    "rust_home_mixer_dwell_regret_alpha_favorite",
-    1.0
-);
-param!(
-    DwellRegretAlphaReply,
-    f64,
-    "rust_home_mixer_dwell_regret_alpha_reply",
-    1.0
-);
-param!(
-    DwellRegretAlphaRetweet,
-    f64,
-    "rust_home_mixer_dwell_regret_alpha_retweet",
-    1.0
-);
-param!(
-    DwellRegretAlphaQuote,
-    f64,
-    "rust_home_mixer_dwell_regret_alpha_quote",
-    1.0
-);
-param!(
-    DwellRegretAlphaShare,
-    f64,
-    "rust_home_mixer_dwell_regret_alpha_share",
-    1.0
-);
-param!(
-    DwellRegretAlphaShareViaDm,
-    f64,
-    "rust_home_mixer_dwell_regret_alpha_share_via_dm",
-    1.0
-);
-param!(
-    DwellRegretAlphaShareViaCopyLink,
-    f64,
-    "rust_home_mixer_dwell_regret_alpha_share_via_copy_link",
-    1.0
-);
-param!(
-    DwellRegretNegNotInterested,
-    f64,
-    "rust_home_mixer_dwell_regret_neg_not_interested",
-    -10000.0
-);
-param!(
-    DwellRegretNegBlockAuthor,
-    f64,
-    "rust_home_mixer_dwell_regret_neg_block_author",
-    -8000.0
-);
-param!(
-    DwellRegretNegMuteAuthor,
-    f64,
-    "rust_home_mixer_dwell_regret_neg_mute_author",
-    -15000.0
-);
-param!(
-    DwellRegretNegReport,
-    f64,
-    "rust_home_mixer_dwell_regret_neg_report",
-    -60000.0
-);
-param!(
-    DwellRegretGateWeights,
-    String,
-    "rust_home_mixer_dwell_regret_gate_weights",
-    "seq_len:0.530298,n_fav:-0.082139,n_reply:0.485541,n_rt_quote:0.056561,n_vqv:-0.072778,n_click:-0.176675,n_bm_share:-0.167574,n_profile_follow:-0.221285,n_photo:-0.106004,n_negfb:0.031839,n_7d:-0.075799,n_1d:-0.241730,active_days:0.047017,active_days_7d:-0.126896,days_since_last:-0.034238,span_days:-0.052186,followers:-0.066642,followings:0.064140,account_age_years:-0.045455"
-);
-param!(
-    DwellRegretGateBias,
-    f64,
-    "rust_home_mixer_dwell_regret_gate_bias",
-    1.033918
-);
-param!(
-    DwellRegretGateThreshold,
-    f64,
-    "rust_home_mixer_dwell_regret_gate_threshold",
-    -0.634264
-);
-param!(
-    DwellRegretGateHysteresisBand,
-    f64,
-    "rust_home_mixer_dwell_regret_gate_hysteresis_band",
+    "rust_home_mixer_multiplicative_vm_engage_bias",
     0.0
 );
 
@@ -576,12 +674,6 @@ param!(
 );
 
 param!(
-    EnableVMRanker,
-    bool,
-    "rust_home_mixer_enable_vm_ranker",
-    true
-);
-param!(
     VMRankerEnableFallback,
     bool,
     "rust_home_mixer_vm_ranker_enable_fallback",
@@ -591,37 +683,91 @@ param!(
     VMRankerClusterId,
     String,
     "rust_home_mixer_vm_ranker_cluster_id",
-    "Experiment3"
+    "Experiment1"
 );
 param!(
-    VMRankerValueModelId,
+    PhoenixExperimentOverrides,
     String,
-    "rust_home_mixer_vm_ranker_value_model_id",
-    "dpp"
+    "rust_home_mixer_phoenix_experiment_overrides",
+    ""
 );
 param!(
-    VMRankerSendHeadWeights,
+    VMRankerSendDebiasInputs,
     bool,
-    "rust_home_mixer_vm_ranker_send_head_weights",
+    "rust_home_mixer_vm_ranker_send_debias_inputs",
+    true
+);
+param!(
+    VMRankerSendPacingInputs,
+    bool,
+    "rust_home_mixer_vm_ranker_send_pacing_inputs",
     false
 );
 param!(
-    VMRankerDppTheta,
-    f64,
-    "rust_home_mixer_vm_ranker_dpp_theta",
-    0.65
+    VMRankerSendHistoryTopics,
+    bool,
+    "rust_home_mixer_vm_ranker_send_history_topics",
+    false
 );
 param!(
-    VMRankerDppMaxSelectedRank,
-    u32,
-    "rust_home_mixer_vm_ranker_dpp_max_selected_rank",
-    150
+    VMRankerSendDppHistory,
+    bool,
+    "rust_home_mixer_vm_ranker_send_dpp_history",
+    false
+);
+param!(
+    VMRankerSendEngagementIneligible,
+    bool,
+    "rust_home_mixer_vm_ranker_send_engagement_ineligible",
+    true
+);
+param!(
+    VMRankerNegativityDemotionEnabled,
+    bool,
+    "rust_home_mixer_vm_ranker_negativity_demotion_enabled",
+    false
+);
+param!(
+    EngagementLabelsMaxCandidates,
+    usize,
+    "rust_home_mixer_engagement_labels_max_candidates",
+    200
+);
+param!(
+    VMRankerSendContentDedupInputs,
+    bool,
+    "rust_home_mixer_vm_ranker_send_content_dedup_inputs",
+    true
+);
+param!(
+    VMRankerDppHistoryMaxItems,
+    usize,
+    "rust_home_mixer_vm_ranker_dpp_history_max_items",
+    50
+);
+param!(
+    HistoryTopicsEnabled,
+    bool,
+    "rust_home_mixer_history_topics_enabled",
+    false
+);
+param!(
+    HistoryTopicsWindowDays,
+    i64,
+    "rust_home_mixer_history_topics_window_days",
+    28
+);
+param!(
+    EnableSerendipityStatsExperimentBucket,
+    bool,
+    "rust_home_mixer_enable_serendipity_stats_experiment_bucket",
+    false
 );
 param!(
     ColdStartImpressionThreshold,
     u32,
     "rust_home_mixer_cold_start_impression_threshold",
-    1000
+    200
 );
 param!(
     ColdStartSlotMin,
@@ -639,20 +785,20 @@ param!(
     ColdStartFollowerCap,
     i64,
     "rust_home_mixer_cold_start_follower_cap",
-    1000
+    50000
 );
 param!(
     ColdStartMaxPostAgeSecs,
     u64,
     "rust_home_mixer_cold_start_max_post_age_secs",
-    86400
+    7200
 );
 
 param!(
     LowImpressionsMaxPositionRatio,
     f64,
     "rust_home_mixer_low_impressions_max_boost_position_ratio",
-    0.85
+    0.97
 );
 
 param!(
@@ -661,12 +807,102 @@ param!(
     "rust_home_mixer_enable_viewer_cold_start_boost",
     true
 );
+param!(
+    EnableColdStartThompsonSampling,
+    bool,
+    "rust_home_mixer_enable_cold_start_thompson_sampling",
+    true
+);
+param!(
+    ColdStartBetaAlpha0,
+    f64,
+    "rust_home_mixer_cold_start_beta_alpha0",
+    0.75
+);
+param!(
+    ColdStartBetaBeta0,
+    f64,
+    "rust_home_mixer_cold_start_beta_beta0",
+    49.25
+);
+param!(
+    ColdStartTsTopK,
+    u32,
+    "rust_home_mixer_cold_start_ts_top_k",
+    2
+);
+param!(
+    ColdStartImpressionScale,
+    f64,
+    "rust_home_mixer_cold_start_impression_scale",
+    1.0
+);
+param!(
+    ColdStartTrackedIds,
+    String,
+    "rust_home_mixer_cold_start_tracked_ids",
+    ""
+);
 
 param!(
     EnableCachedPosts,
     bool,
     "rust_home_mixer_enable_cached_posts",
     true
+);
+param!(
+    SkipCachedPostsOnExplicitRefresh,
+    bool,
+    "rust_home_mixer_skip_cached_posts_on_explicit_refresh",
+    false
+);
+param!(
+    RescoreCachedPostsAlways,
+    bool,
+    "rust_home_mixer_rescore_cached_posts_always",
+    false
+);
+param!(
+    EnableUnderTheHood,
+    bool,
+    "rust_home_mixer_enable_under_the_hood",
+    false
+);
+param!(
+    EnableUnderTheHoodFrame,
+    bool,
+    "rust_home_mixer_enable_under_the_hood_frame",
+    false
+);
+param!(
+    EnableUnderTheHoodSetting,
+    bool,
+    "rust_home_mixer_enable_under_the_hood_setting",
+    false
+);
+param!(
+    EnableUnderTheHoodLimit,
+    bool,
+    "rust_home_mixer_enable_under_the_hood_limit",
+    false
+);
+param!(
+    EnablePostHeadsCard,
+    bool,
+    "rust_home_mixer_enable_post_heads_card",
+    false
+);
+param!(
+    EnableExactPostHeads,
+    bool,
+    "rust_home_mixer_enable_exact_post_heads",
+    false
+);
+param!(
+    EnablePostHeadsSupplementaryFrame,
+    bool,
+    "rust_home_mixer_enable_post_heads_supplementary_frame",
+    false
 );
 param!(
     MaxPostsToCache,
@@ -679,6 +915,12 @@ param!(
     i32,
     "rust_home_mixer_min_video_duration_ms",
     10_000
+);
+param!(
+    CompletionMinVideoDurationMs,
+    i32,
+    "rust_home_mixer_completion_min_video_duration_ms",
+    30_000
 );
 
 param!(
@@ -720,12 +962,82 @@ param!(
     "rust_home_mixer_engagement_signals_max_per_type",
     15
 );
+param!(
+    SimclustersMaxCandidateAgeHours,
+    i32,
+    "rust_home_mixer_simclusters_max_candidate_age_hours",
+    48
+);
+param!(
+    SimclustersMaxResults,
+    u32,
+    "rust_home_mixer_simclusters_max_results",
+    800
+);
+param!(
+    EnableSidSource,
+    bool,
+    "rust_home_mixer_enable_sid_source",
+    false
+);
+param!(
+    SidSourceMaxResults,
+    u32,
+    "rust_home_mixer_sid_source_max_results",
+    800
+);
+param!(
+    SidSourceMaxSeeds,
+    usize,
+    "rust_home_mixer_sid_source_max_seeds",
+    50
+);
+param!(
+    SidSourceMaxPerSeed,
+    u32,
+    "rust_home_mixer_sid_source_max_per_seed",
+    100
+);
+param!(
+    SidSourceMinPrefixDepth,
+    u32,
+    "rust_home_mixer_sid_source_min_prefix_depth",
+    3
+);
 
 param!(
     EnableUserInstalledAppsHydration,
     bool,
     "rust_home_mixer_enable_user_installed_apps_hydration",
     true
+);
+
+param!(
+    EnableRecentSearchQueriesHydration,
+    bool,
+    "rust_home_mixer_enable_recent_search_queries_hydration",
+    false
+);
+
+param!(
+    EnableUserSignupTime,
+    bool,
+    "rust_home_mixer_enable_user_signup_time",
+    true
+);
+
+param!(
+    PhoenixRequestCacheFollowedUsersSize,
+    usize,
+    "rust_home_mixer_phoenix_request_cache_followed_users_size",
+    0
+);
+
+param!(
+    PhoenixRankerFollowedUsersSize,
+    usize,
+    "rust_home_mixer_phoenix_ranker_followed_users_size",
+    0
 );
 
 param!(
@@ -791,19 +1103,49 @@ param!(
     NewUserMinEngagementFilterUseRatio,
     bool,
     "rust_home_mixer_new_user_min_engagement_filter_use_ratio",
-    false
+    true
 );
 param!(
     NewUserMinEngagementThreshold,
     f64,
     "rust_home_mixer_new_user_min_engagement_threshold",
-    0.0
+    0.004
+);
+param!(
+    NewUserMinEngagementFilterConditions,
+    Vec<String>,
+    "rust_home_mixer_new_user_min_engagement_filter_conditions",
+    vec![]
 );
 param!(
     NewUserMinEngagementFilterMaxAccountAgeSecs,
     u64,
     "rust_home_mixer_new_user_min_engagement_filter_max_account_age_secs",
     1800
+);
+param!(
+    EnableNewUserSoftNsfwFilter,
+    bool,
+    "rust_home_mixer_enable_new_user_soft_nsfw_filter",
+    false
+);
+param!(
+    NewUserSoftNsfwFilterMaxAccountAgeSecs,
+    u64,
+    "rust_home_mixer_new_user_soft_nsfw_filter_max_account_age_secs",
+    604800
+);
+param!(
+    NewUserSoftNsfwFilterMaxScoringSeqLength,
+    u64,
+    "rust_home_mixer_new_user_soft_nsfw_filter_max_scoring_seq_length",
+    100
+);
+param!(
+    EnableNonNsfwConsumerSoftNsfwFilter,
+    bool,
+    "rust_home_mixer_enable_non_nsfw_consumer_soft_nsfw_filter",
+    false
 );
 param!(
     NewUserMinEngagementFilterMaxResurrectionAgeSecs,
@@ -818,6 +1160,36 @@ param!(
     true
 );
 param!(
+    EnableAuthorEngagementCountsHydration,
+    bool,
+    "rust_home_mixer_enable_author_engagement_counts_hydration",
+    true
+);
+param!(
+    EnablePostEngagers,
+    bool,
+    "rust_home_mixer_enable_post_engagers",
+    false
+);
+param!(
+    EnableExtendedPostEngagementCounts,
+    bool,
+    "rust_home_mixer_enable_extended_post_engagement_counts",
+    true
+);
+param!(
+    EnableImmersiveEngagementCounts,
+    bool,
+    "rust_home_mixer_enable_immersive_engagement_counts",
+    true
+);
+param!(
+    PhoenixAuthorCountsClusters,
+    Vec<String>,
+    "rust_home_mixer_phoenix_author_counts_clusters",
+    vec!["Experiment12Fou".to_string(), "Experiment5Fou".to_string()]
+);
+param!(
     EnableSemanticIdHydration,
     bool,
     "rust_home_mixer_enable_semantic_id_hydration",
@@ -827,13 +1199,7 @@ param!(
     SidServerEndpoint,
     String,
     "rust_home_mixer_sid_server_endpoint",
-    "xds://xai-recsys-sid-v8-root.prod.recsys-infra:grpc"
-);
-param!(
-    UseEngagementCounterViewCountForImpressionBoost,
-    bool,
-    "rust_home_mixer_use_engagement_counter_view_count_for_impression_boost",
-    true
+    "xds://xai-recsys-sid-v8-search-root.prod.recsys-infra:grpc"
 );
 param!(
     EnableAdsSource,
@@ -850,10 +1216,57 @@ param!(
 );
 
 param!(
+    EnableAdsHistoryXdcCacheWrite,
+    bool,
+    "rust_home_mixer_enable_ads_history_xdc_cache_write",
+    true
+);
+param!(
+    AdsHistoryCacheTtlSecs,
+    u64,
+    "rust_home_mixer_ads_history_cache_ttl_secs",
+    300
+);
+
+param!(
+    EnableAdsFunnelTrace,
+    bool,
+    "rust_home_mixer_enable_ads_funnel_trace",
+    true
+);
+
+param!(
     AdsBlenderType,
     String,
     "rust_home_mixer_ads_blender",
-    "partition_organic_low_risk"
+    "slot_spread"
+);
+
+param!(
+    AdsFollowingMinPosts,
+    u32,
+    "rust_home_mixer_ads_following_min_posts",
+    2
+);
+
+param!(
+    EnableAdsBrandSafetyVerdictV2,
+    bool,
+    "rust_home_mixer_ads_bs_v2_exp_enabled",
+    false
+);
+
+param!(
+    EnableAdsAuthorBrandSafetyFallback,
+    bool,
+    "rust_home_mixer_ads_bs_author_fallback_enabled",
+    true
+);
+param!(
+    EnableAdsBrandSafetySfaScore,
+    bool,
+    "rust_home_mixer_ads_bs_sfa_score_enabled",
+    false
 );
 param!(
     AdsTimeGapTSec,
@@ -879,7 +1292,84 @@ param!(
     "rust_home_mixer_ads_time_gap_min_organic_gap",
     3
 );
-param!(UseXdsForUas, bool, "rust_home_mixer_use_xds_for_uas", true);
+param!(
+    AdsUserStateKeepPct,
+    Vec<u64>,
+    "rust_home_mixer_ads_user_state_keep_pct",
+    vec![]
+);
+param!(
+    AdsUserStateSpacing,
+    Vec<u64>,
+    "rust_home_mixer_ads_user_state_spacing",
+    vec![]
+);
+param!(
+    AdsUserStateFirstAdAfterPosts,
+    Vec<u64>,
+    "rust_home_mixer_ads_user_state_first_ad_after_posts",
+    vec![]
+);
+param!(
+    AdsPageScoreKeepPct,
+    Vec<u64>,
+    "rust_home_mixer_ads_page_score_keep_pct",
+    vec![]
+);
+param!(
+    AdsPageScoreSpacing,
+    Vec<u64>,
+    "rust_home_mixer_ads_page_score_spacing",
+    vec![]
+);
+param!(
+    AdsPageScoreLowThreshold,
+    f64,
+    "rust_home_mixer_ads_page_score_low_threshold",
+    0.0
+);
+param!(
+    AdsPageScoreHighThreshold,
+    f64,
+    "rust_home_mixer_ads_page_score_high_threshold",
+    0.0
+);
+param!(
+    AdsPageScoreTopK,
+    u32,
+    "rust_home_mixer_ads_page_score_top_k",
+    20
+);
+param!(
+    AdsUserLoadEvenSpread,
+    bool,
+    "rust_home_mixer_ads_user_load_even_spread",
+    false
+);
+param!(
+    AdsTopFirstAdAfterPosts,
+    u32,
+    "rust_home_mixer_ads_top_first_ad_after_posts",
+    0
+);
+param!(
+    AdsLaterKeepPct,
+    u64,
+    "rust_home_mixer_ads_later_keep_pct",
+    100
+);
+param!(
+    EnableAdsOnlyTimeline,
+    bool,
+    "rust_home_mixer_enable_ads_only_timeline",
+    false
+);
+param!(
+    AdsOnlyTimelineViewerIds,
+    Vec<u64>,
+    "rust_home_mixer_ads_only_timeline_viewer_ids",
+    vec![]
+);
 param!(
     UasSourceDataType,
     String,
@@ -890,7 +1380,7 @@ param!(
     MaxSeqLengthScoring,
     u32,
     "rust_home_mixer_max_seq_length_scoring",
-    1024
+    2048
 );
 param!(
     MaxSeqLengthRetrieval,
@@ -904,6 +1394,12 @@ param!(
     bool,
     "rust_home_mixer_enable_ad_adjacent_served_filter",
     false
+);
+param!(
+    EnableOrganicSameAuthorAdFilter,
+    bool,
+    "rust_home_mixer_enable_organic_same_author_ad_filter",
+    true
 );
 param!(
     EnableServedFilterAllRequests,
@@ -938,6 +1434,13 @@ param!(
 );
 
 param!(
+    EnableFavHoldout,
+    bool,
+    "rust_home_mixer_enable_fav_holdout",
+    false
+);
+
+param!(
     EnableEntryIdRandomHash,
     bool,
     "rust_home_mixer_enable_entry_id_random_hash",
@@ -952,6 +1455,13 @@ param!(
 );
 
 param!(
+    EnableAiTrendFeedbackContext,
+    bool,
+    "rust_home_mixer_enable_ai_trend_feedback_context",
+    false
+);
+
+param!(
     EnablePhoenixRequestCacheSideEffect,
     bool,
     "rust_home_mixer_enable_phoenix_request_cache_side_effect",
@@ -961,6 +1471,30 @@ param!(
     PhoenixRequestCacheSideEffectTtlSeconds,
     u64,
     "rust_home_mixer_phoenix_request_cache_side_effect_ttl_seconds",
+    10800
+);
+param!(
+    EnableTeacherScoreSideEffect,
+    bool,
+    "rust_home_mixer_enable_teacher_score_side_effect",
+    true
+);
+param!(
+    TeacherActionIndices,
+    Vec<u64>,
+    "rust_home_mixer_teacher_action_indices",
+    vec![1, 4, 5, 6, 11, 12, 13, 14, 16, 17, 21, 23, 25, 29, 30, 32, 33, 37, 38, 39, 47, 59]
+);
+param!(
+    TeacherContinuousIndices,
+    Vec<u64>,
+    "rust_home_mixer_teacher_continuous_indices",
+    vec![0, 1, 2, 3, 4]
+);
+param!(
+    TeacherTtlSeconds,
+    u64,
+    "rust_home_mixer_teacher_ttl_seconds",
     10800
 );
 
@@ -982,6 +1516,18 @@ param!(
     Vec<u64>,
     "rust_home_mixer_author_served_metrics_author_ids",
     vec![]
+);
+param!(
+    EnablePopularPostsSource,
+    bool,
+    "rust_home_mixer_enable_popular_posts_source",
+    true
+);
+param!(
+    PopularPostsMaxResults,
+    u32,
+    "rust_home_mixer_popular_posts_max_results",
+    500
 );
 
 param!(
@@ -1017,6 +1563,12 @@ param!(
     usize,
     "rust_home_mixer_exclude_served_tweet_ids_number",
     100
+);
+param!(
+    EnableCrossPlatformServedIds,
+    bool,
+    "rust_home_mixer_enable_cross_platform_served_ids",
+    false
 );
 
 param!(
@@ -1055,6 +1607,30 @@ param!(
     "rust_home_mixer_jetfuel_frame_nfl_timeline_rotation_enabled",
     false
 );
+param!(
+    EnableJetfuelFrameGrokbotSuggestedTasks,
+    bool,
+    "rust_home_mixer_jetfuel_frame_grokbot_suggested_tasks_enabled",
+    false
+);
+param!(
+    JetfuelFrameGrokbotSuggestedTasksFatigueHours,
+    u32,
+    "rust_home_mixer_jetfuel_frame_grokbot_suggested_tasks_fatigue_hours",
+    6
+);
+param!(
+    EnableJetfuelFrameGrokbotBlackFriday,
+    bool,
+    "rust_home_mixer_jetfuel_frame_grokbot_black_friday_enabled",
+    false
+);
+param!(
+    JetfuelFrameGrokbotBlackFridayFatigueHours,
+    u32,
+    "rust_home_mixer_jetfuel_frame_grokbot_black_friday_fatigue_hours",
+    6
+);
 
 param!(
     EnableFeedSurvey,
@@ -1063,10 +1639,287 @@ param!(
     false
 );
 param!(
-    FeedSurveyFatigueHours,
+    FeedSurveyFatigueMinutes,
     u32,
-    "rust_home_mixer_feed_survey_fatigue_hours",
-    24
+    "rust_home_mixer_feed_survey_fatigue_minutes",
+    1440
+);
+
+param!(
+    EnableVideoCarousel,
+    bool,
+    "rust_home_mixer_enable_video_carousel",
+    false
+);
+param!(
+    VideoCarouselFatigueMinutes,
+    u32,
+    "rust_home_mixer_video_carousel_fatigue_minutes",
+    60
+);
+param!(
+    VideoCarouselPosition,
+    u32,
+    "rust_home_mixer_video_carousel_position",
+    6
+);
+param!(
+    EnableVideoCarouselHeaderIcon,
+    bool,
+    "rust_home_mixer_enable_video_carousel_header_icon",
+    false
+);
+param!(
+    EnableVideoCarouselSeeLessOften,
+    bool,
+    "rust_home_mixer_enable_video_carousel_see_less_often",
+    false
+);
+param!(
+    VideoCarouselSeeLessOftenHideHours,
+    u32,
+    "rust_home_mixer_video_carousel_see_less_often_hide_hours",
+    720
+);
+param!(
+    VideoCarouselBackoffIgnoredCount,
+    u32,
+    "rust_home_mixer_video_carousel_backoff_ignored_count",
+    0
+);
+param!(
+    VideoCarouselBackoffMinutes,
+    u32,
+    "rust_home_mixer_video_carousel_backoff_minutes",
+    240
+);
+param!(
+    VideoCarouselTapperFatigueMinutes,
+    u32,
+    "rust_home_mixer_video_carousel_tapper_fatigue_minutes",
+    0
+);
+param!(
+    VideoCarouselBackoffScheduleMinutes,
+    Vec<u64>,
+    "rust_home_mixer_video_carousel_backoff_schedule_minutes",
+    vec![]
+);
+param!(
+    EnableVideoCarouselAuthorDedupe,
+    bool,
+    "rust_home_mixer_enable_video_carousel_author_dedupe",
+    true
+);
+param!(
+    VideoCarouselSemanticIdDedupeLevels,
+    u32,
+    "rust_home_mixer_video_carousel_semantic_id_dedupe_levels",
+    3
+);
+param!(
+    EnableVideoCarouselEmbeddingDedupe,
+    bool,
+    "rust_home_mixer_enable_video_carousel_embedding_dedupe",
+    true
+);
+param!(
+    VideoCarouselEmbeddingDedupeThreshold,
+    f64,
+    "rust_home_mixer_video_carousel_embedding_dedupe_threshold",
+    0.75
+);
+param!(
+    EnableVideoCarouselCtrModel,
+    bool,
+    "rust_home_mixer_enable_video_carousel_ctr_model",
+    false
+);
+param!(
+    VideoCarouselCtrModelName,
+    String,
+    "rust_home_mixer_video_carousel_ctr_model_name",
+    "lr_v8_search_video_1_2026-11-03_no_high_risk"
+);
+param!(
+    VideoCarouselEmbeddingVersion,
+    String,
+    "rust_home_mixer_video_carousel_embedding_version",
+    "v8_search_video_1"
+);
+param!(
+    EnableVideoCarouselHighRiskFilter,
+    bool,
+    "rust_home_mixer_enable_video_carousel_high_risk_filter",
+    true
+);
+param!(
+    EnableVideoCarouselMediumRiskFilter,
+    bool,
+    "rust_home_mixer_enable_video_carousel_medium_risk_filter",
+    true
+);
+param!(
+    VideoCarouselExcludedSafetyLabels,
+    Vec<String>,
+    "rust_home_mixer_video_carousel_excluded_safety_labels",
+    vec![]
+);
+param!(
+    EnableVideoCarouselSeenFilter,
+    bool,
+    "rust_home_mixer_enable_video_carousel_seen_filter",
+    true
+);
+param!(
+    EnableCrossAccountSeenFilter,
+    bool,
+    "rust_home_mixer_enable_cross_account_seen_filter",
+    false
+);
+param!(
+    CrossAccountSeenInNetworkExemption,
+    String,
+    "rust_home_mixer_cross_account_seen_in_network_exemption",
+    "none"
+);
+param!(
+    EnableVideoCarouselTakeFromFeed,
+    bool,
+    "rust_home_mixer_enable_video_carousel_take_from_feed",
+    false
+);
+param!(
+    EnableVideoCarouselMoeSource,
+    bool,
+    "rust_home_mixer_enable_video_carousel_moe_source",
+    false
+);
+param!(
+    EnableVideoCarouselMoeOnly,
+    bool,
+    "rust_home_mixer_enable_video_carousel_moe_only",
+    false
+);
+param!(
+    EnableVideoCarouselPopularVideoSource,
+    bool,
+    "rust_home_mixer_enable_video_carousel_popular_video_source",
+    false
+);
+param!(
+    VideoCarouselPopularVideoClusterId,
+    String,
+    "rust_home_mixer_video_carousel_popular_video_cluster_id",
+    "Experiment26Fou"
+);
+param!(
+    VideoCarouselPopularVideoMaxResults,
+    u32,
+    "rust_home_mixer_video_carousel_popular_video_max_results",
+    100
+);
+param!(
+    EnableVideoCarouselPopularOnly,
+    bool,
+    "rust_home_mixer_enable_video_carousel_popular_only",
+    false
+);
+param!(
+    EnableVideoCarouselCandidatesLogging,
+    bool,
+    "rust_home_mixer_enable_video_carousel_candidates_logging",
+    true
+);
+param!(
+    VideoCarouselVideoOpenWeight,
+    f64,
+    "rust_home_mixer_video_carousel_video_open_weight",
+    1.0
+);
+param!(
+    VideoCarouselImmersiveVqvWeight,
+    f64,
+    "rust_home_mixer_video_carousel_immersive_vqv_weight",
+    0.0
+);
+param!(
+    VideoCarouselOpenTimesImmersiveDwellWeight,
+    f64,
+    "rust_home_mixer_video_carousel_open_times_immersive_dwell_weight",
+    0.0
+);
+param!(
+    VideoCarouselWeightedScoreWeight,
+    f64,
+    "rust_home_mixer_video_carousel_weighted_score_weight",
+    0.0
+);
+param!(
+    VideoCarouselVideoContinuationWeight,
+    f64,
+    "rust_home_mixer_video_carousel_video_continuation_weight",
+    0.0
+);
+param!(
+    VideoCarouselNotInterestedWeight,
+    f64,
+    "rust_home_mixer_video_carousel_not_interested_weight",
+    0.0
+);
+param!(
+    VideoCarouselValueModelWeight,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_weight",
+    0.0
+);
+param!(
+    VideoCarouselValueModelNotDwelledPowerExponent,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_not_dwelled_power_exponent",
+    -0.5
+);
+param!(
+    VideoCarouselValueModelNotDwelledPowerOffset,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_not_dwelled_power_offset",
+    0.11
+);
+param!(
+    VideoCarouselValueModelEngageBias,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_engage_bias",
+    0.1
+);
+param!(
+    VideoCarouselValueModelDwellTimeWeight,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_dwell_time_weight",
+    0.03
+);
+param!(
+    VideoCarouselValueModelVideoContinuationWeight,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_video_continuation_weight",
+    0.018
+);
+param!(
+    VideoCarouselImmersiveClusterId,
+    String,
+    "rust_home_mixer_video_carousel_immersive_cluster_id",
+    "Experiment3Fou"
+);
+param!(
+    VideoCarouselImmersiveAggregationType,
+    String,
+    "rust_home_mixer_video_carousel_immersive_aggregation_type",
+    "IMMERSIVE_LONG_DWELL"
+);
+param!(
+    VideoCarouselExtraCandidates,
+    usize,
+    "rust_home_mixer_video_carousel_extra_candidates",
+    30
 );
 
 param!(
@@ -1081,4 +1934,10 @@ param!(
     u32,
     "rust_home_mixer_phoenix_scores_result_size",
     2800
+);
+param!(
+    EnableFairShareRanking,
+    bool,
+    "rust_home_mixer_enable_fair_share_ranking",
+    true
 );

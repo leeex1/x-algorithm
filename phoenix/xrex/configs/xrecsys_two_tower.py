@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 X.AI Corp.
+import copy
 import importlib
 import importlib.util
 import itertools
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import xrex.configs.xrecsys_two_tower_evals
 from xai_proto import recsys_pb2
+from xrex import settings
 from xrex.configs import config_registry, data_feeds
 from xrex.data.parquet_recsys import (
     PhoenixDataset,
@@ -16,6 +18,7 @@ from xrex.data.recsys.constants import continuous_action_type_map
 from xrex.data.recsys.feature_config import CategoricalFeature
 from xrex.data.recsys.recsys_batch import EMBEDDING_CONFIG
 from xrex.data.recsys.sequence_packing import BetaLengthDistribution
+from xrex.data.retrieval_dataset import RetrievalDataset
 from xrex.models.recsys_attention import RecsysAttentionConfig
 from xrex.models.recsys_embedding import HashKeys, HashTable
 from xrex.models.recsys_feature_prep import FeaturePrepConfig
@@ -31,13 +34,13 @@ from xrex.models.recsys_two_tower_model import (
 )
 from xrex.models.scaling import ScaleConfig
 from xrex.models.transformer import FeedForwardConfig, RematType, TransformerConfig
-from xrex.optimizers.optim import OptimConfig
 from xrex.optimizers.recsys.config import RecsysEmbeddingOptimConfig
+from xrex.optimizers.recsys.dense_optim import RecsysDenseOptimConfig
+from xrex.optimizers.recsys.muon_h import MuonHConfig
 from xrex.optimizers.recsys.rowwise_adagrad import RecsysRowwiseAdagradConfig
 from xrex.optimizers.schedule import ConstantSampleSchedule
 from xrex.train.parallel_config import ParallelConfig
-from xrex.train.trainer import CheckpointConfig
-from xrex.train.trainer_recsys import RecsysTrainer
+from xrex.train.trainer_recsys import RecsysCheckpointConfig, RecsysTrainer
 
 PAD_TOKEN = 0
 INPUT_VOCAB_K = 512
@@ -108,6 +111,8 @@ def _make_feature_prep_config(mparams: dict, scale_config: ScaleConfig) -> Featu
         sid_cross_attn=mparams.get("sid_cross_attn", False),
         enable_product_surface=mparams.get("use_product_surface", False),
         enable_post_age=False,
+        enable_time_gap=mparams.get("enable_time_gap", False),
+        time_gap_lr_scale=mparams.get("time_gap_lr_scale", 1.0),
         enable_timezone=enable_ctx,
         enable_dwell_time=mparams.get("enable_dwell_time", True),
         enable_time_of_day=False,
@@ -186,8 +191,10 @@ def _make_cfg(
     cfg["user_hash_scales"] = [196_742_702, 1_852_108_266]
     cfg["user_biases"] = [193_5840_681, 16_7407_236]
     cfg["user_modulus"] = 2_859_568_897
-    cfg["item_hash_scales"] = [2_161_410_491, 1_754_358_832]
-    cfg["item_biases"] = [1_935_840_681, 167_407_236]
+    num_item_hashes = cfg.get("num_item_hashes", 2)
+    assert num_item_hashes in (1, 2), f"num_item_hashes must be 1 or 2, got {num_item_hashes}"
+    cfg["item_hash_scales"] = [2_161_410_491, 1_754_358_832][:num_item_hashes]
+    cfg["item_biases"] = [1_935_840_681, 167_407_236][:num_item_hashes]
     cfg["item_modulus"] = 2_361_375_383
     cfg["author_hash_scales"] = [371_965_780, 328_930_218]
     cfg["author_biases"] = [139_686_260, 37_755_056]
@@ -243,6 +250,7 @@ def _make_dataset(
                 global_ids_file_path=_global_ids_file_path,
                 use_post_sid=_use_post_sid,
                 sid_num_levels=_sid_num_levels,
+                ld_label_exclude_clicks=mparams.get("ld_label_exclude_clicks", False),
             )
         case _:
             raise ValueError(f"Uknown {dataset_type=}, must be one of {DATASET_TYPES}")
@@ -256,7 +264,7 @@ def _xrecsys_two_tower_combined_base() -> dict:
         "enable_user_location_feature": True,
         "enable_user_gender_feature": True,
         "enable_user_age_feature": True,
-        "enable_user_installed_apps": True,
+        "enable_user_installed_apps": False,
         "candidate_seq_len": 64,
         "num_negatives_per_example": 0,
         "num_global_negatives_per_example": 64,
@@ -270,9 +278,9 @@ def _xrecsys_two_tower_combined_base() -> dict:
         "total_samples": 1e11,
         "empty_history_user_dropout_rate": 0.1,
         "learning_rate": 2e-3,
-        "emb_learning_rate": 0.1,
-        "qk_norm": False,
-        "attn_logit_cap": 80.0,
+        "emb_learning_rate": 0.2,
+        "qk_norm": True,
+        "attn_logit_cap": -1,
         "primer_norm": True,
         "feature_prep_enabled": True,
         "enable_candidate_tower_linear_proj": False,
@@ -290,10 +298,14 @@ def _xrecsys_two_tower_combined_base() -> dict:
             recsys_pb2.ActionName.CLIENT_TWEET_BOOKMARK,
             recsys_pb2.ActionName.CLIENT_TWEET_SHARE,
         ],
-        "num_candidate_heads": 2,
-        "head_names": ["home", "immersive"],
+        "ld_positive_actions": [recsys_pb2.ActionName.CLIENT_TWEET_RECAP_DWELLED],
+        "num_candidate_heads": 3,
+        "head_names": ["home", "immersive", "ld"],
+        "w_ld": 0.75,
         "head_dataset_mapping": {
             "HOME": 0,
+            "HOME_COLD": 0,
+            "HOME_HOT": 0,
             "IMMERSIVE4Day": 1,
             "IMMERSIVE2Day": 1,
             "IMMERSIVENSFW": 1,
@@ -304,6 +316,24 @@ def _xrecsys_two_tower_combined_base() -> dict:
             "IMMERSIVE2Day",
             "IMMERSIVENSFW",
         ],
+        "split_home_checkpoint": True,
+        "cold_start_max_age_seconds": 7200,
+        "user_query_heads": 4,
+        "user_query_head_init_std": 0.02,
+        "mol_item_components": 1,
+        "mol_item_adapter_rank": 64,
+        "mol_gate_hidden": 32,
+        "mol_conditioned_gate": True,
+        "mol_train_user_chunk": 96,
+        "mol_side_table_in_checkpoint": True,
+        "mask_in_batch_false_negatives": True,
+        "fixed_temperature": 0.006,
+        "positive_count_user_weight_power": 0.5,
+        "own_negative_logit_offset": -2.0,
+        "dense_params_ema_decay": 0.99,
+        "dense_params_ema_in_checkpoint": True,
+        "sid_prefix2_embed_dim": 128,
+        "sid_prefix3_embed_dim": 128,
         "max_posts": 28_672_000,
         "use_user_embedding": False,
         "use_post_embedding": False,
@@ -328,18 +358,145 @@ def _xrecsys_two_tower_combined_base() -> dict:
     }
 
 
+def _immersive_only_base() -> dict:
+    return {
+        "history_seq_len": 1023,
+        "enable_user_country_feature": True,
+        "enable_user_language_feature": True,
+        "enable_user_location_feature": True,
+        "enable_user_gender_feature": True,
+        "enable_user_age_feature": True,
+        "enable_user_installed_apps": True,
+        "candidate_seq_len": 64,
+        "num_negatives_per_example": 0,
+        "num_global_negatives_per_example": 64,
+        "num_layers": 8,
+        "emb_size": 1024,
+        "emb_table_width": 1024,
+        "query_heads": 16,
+        "kv_heads": 4,
+        "base_batch_size": 32,
+        "bs_per_device": 480,
+        "ep": 8 * 8,
+        "dp": 1,
+        "total_samples": 1e11,
+        "empty_history_user_dropout_rate": 0.1,
+        "learning_rate": 2e-3,
+        "emb_learning_rate": 0.1,
+        "qk_norm": False,
+        "attn_logit_cap": 80.0,
+        "primer_norm": True,
+        "attn_impl": "pallas_ranker_varlen_attn",
+        "feature_prep_enabled": True,
+        "enable_candidate_tower_linear_proj": False,
+        "apply_u2u_and_i2i_loss": False,
+        "eval_bs_per_device": 8,
+        "eval_every_n": 1000,
+        "target_dataset_type": RetrievalDataset.IMMERSIVE2Day,
+        "extra_eval_dataset_types": ["IMMERSIVE4Day", "EVERGREEN", "IMMERSIVENSFW"],
+        "checkpoint_dataset_names": [
+            "IMMERSIVE4Day",
+            "IMMERSIVE2Day",
+            "IMMERSIVENSFW",
+            "EVERGREEN",
+        ],
+        "max_posts": 40_960_000,
+        "positive_actions": [
+            recsys_pb2.ActionName.SERVER_TWEET_FAV,
+            recsys_pb2.ActionName.SERVER_TWEET_REPLY,
+            recsys_pb2.ActionName.SERVER_TWEET_QUOTE,
+            recsys_pb2.ActionName.SERVER_TWEET_RETWEET,
+            recsys_pb2.ActionName.CLIENT_TWEET_VIDEO_QUALITY_VIEW,
+            recsys_pb2.ActionName.CLIENT_TWEET_FOLLOW_AUTHOR,
+            recsys_pb2.ActionName.CLIENT_TWEET_BOOKMARK,
+            recsys_pb2.ActionName.CLIENT_TWEET_SHARE,
+        ],
+        "use_user_embedding": False,
+        "use_post_embedding": False,
+        "use_post_sid": True,
+        "sid_embed_dim": 1024,
+        "sid_num_levels": 6,
+        "sid_codebook_size": 256,
+        "sid_hash_level": True,
+        "sid_cross_attn": True,
+        "global_ids_file_path": data_feeds.SID_VIDEO_GLOBAL_IDS_PLACEHOLDER,
+        "use_seqpack": True,
+        "right_anchored_rope": True,
+        "effective_sequence_len": 513,
+        "seqpack_distribution": BetaLengthDistribution(
+            min_len=0,
+            max_len=1023,
+            mean_len=511,
+            alpha=1.0,
+            beta=1.0,
+            block_size=128,
+        ),
+    }
+
+
+def _home_retrieval_base() -> dict:
+    return {
+        **_xrecsys_two_tower_combined_base(),
+        "num_candidate_heads": 2,
+        "head_names": ["home", "ld"],
+        "head_dataset_mapping": {"HOME": 0, "HOME_COLD": 0, "HOME_HOT": 0},
+        "checkpoint_dataset_names": ["HOME"],
+        "ld_label_exclude_clicks": True,
+        "attn_impl": "cutedsl_ranker_varlen_attn",
+        "num_microbatch": 6,
+        "continuous_metrics_mae_mean": True,
+        "unroll_layer_stack": True,
+        "overlap_step_host_work": True,
+        "use_async_emb": True,
+        "use_row_emb": True,
+        "mol_fused_gate": True,
+        "sid_embed_dim": 128,
+        "mol_serving_kernel": True,
+        "eval_bs_per_device": 64,
+        "train_topic_name": settings.HOME_RETRIEVAL_RUST_KAFKA_TOPIC,
+        "enable_time_gap": True,
+        "time_gap_lr_scale": 4.0,
+        "emb_optim_config": RecsysEmbeddingOptimConfig(
+            rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                learning_rate=0.6,
+                lazy_decay=True,
+                weight_decay=1e-4,
+                weight_decay_exempt_window=37,
+                stochastic_rounding=True,
+            ),
+        ),
+        "optim_config": RecsysDenseOptimConfig(
+            optim="muon_h",
+            weight_decay=1e-3,
+            b1=0.95,
+            b2=0.98,
+            muon_h=MuonHConfig(
+                include_patterns="decoder_layer,_proj,sid_xattn_qkv",
+                exclude_patterns="embed,_emb,logits,vocab,norm,table,_sid_prefix",
+                fused_projection_splits="qkv:128",
+                lr_scale=0.12,
+            ),
+        ),
+    }
+
+
 _H100_OVERRIDES = {
     "bs_per_device": 480,
     "ep": 128,
-    "attn_impl": "pallas_ranker_varlen_attn",
+    "attn_impl": "cutedsl_ranker_varlen_attn",
 }
 
-_GB300_OVERRIDES = {
-    "bs_per_device": 768,
+_GB300_OVERRIDES = {"bs_per_device": 960, "ep": 64, "attn_impl": "cutedsl_ranker_varlen_attn"}
+
+_HOME_RETRIEVAL_H100_OVERRIDES = {
+    "bs_per_device": 960,
+    "ep": 64,
+    "remat_policy": RematType.SAVE_H100_RECSYS,
+}
+
+_HOME_RETRIEVAL_GB300_OVERRIDES = {
+    "bs_per_device": 1920,
     "ep": 32,
-    "attn_impl": "cutedsl_ranker_varlen_attn",
-    "remat_policy": RematType.SAVE_GB300_RECSYS,
-    "unroll_layer_stack": True,
 }
 
 
@@ -395,8 +552,85 @@ MODEL_CFGS = {
         author_vocab_size=30_000_000,
         ip_vocab_size=0,
     ),
+    "xrecsys_two_tower_immersive_only": _make_cfg(
+        _immersive_only_base(),
+        user_vocab_size=0,
+        item_vocab_size=0,
+        item_hash_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+    ),
+    "xrecsys_two_tower_immersive_only_post_id": _make_cfg(
+        {
+            **_immersive_only_base(),
+            "bs_per_device": 256,
+            "ep": 3 * 8,
+            "use_post_embedding": True,
+            "num_item_hashes": 1,
+            "sid_cross_attn": False,
+            "empty_history_user_dropout_rate": 0.0,
+            "eval_full_history": True,
+            "positive_actions": [
+                *_immersive_only_base()["positive_actions"],
+                recsys_pb2.ActionName.CLIENT_TWEET_CLICK_PROFILE,
+            ],
+            "learning_rate": 7.1e-4,
+            "optim_config": RecsysDenseOptimConfig(
+                optim="muon",
+                muon_consistent_rms=0.2,
+                muon_matrix_weight_decay=0.014,
+                muon_split_fused="qkv:128",
+                muon_ns_shard_group_size=8,
+                adam_embedding_weight_decay=0.014,
+                b1=0.95,
+                b2=0.98,
+            ),
+            "emb_optim_config": RecsysEmbeddingOptimConfig(
+                rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                    learning_rate=0.198,
+                    half_life_steps=2500,
+                    lazy_decay=True,
+                    weight_decay=2.8e-4,
+                ),
+            ),
+        },
+        user_vocab_size=0,
+        item_vocab_size=100_000_000,
+        item_hash_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+    ),
+    "xrecsys_two_tower_immersive_only_gb300": _make_cfg(
+        {
+            **_immersive_only_base(),
+            "attn_impl": "cutedsl_ranker_varlen_attn",
+            "remat_policy": RematType.SAVE_GB300_RECSYS,
+            "unroll_layer_stack": True,
+            "bs_per_device": 512,
+            "ep": 32,
+            "eval_bs_per_device": 16,
+            "qk_norm": True,
+            "attn_logit_cap": -1,
+        },
+        user_vocab_size=0,
+        item_vocab_size=0,
+        item_hash_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+    ),
     "xrecsys_two_tower_combined": _make_cfg(
         {**_xrecsys_two_tower_combined_base(), **_H100_OVERRIDES},
+        user_vocab_size=0,
+        item_vocab_size=0,
+        item_hash_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+    ),
+    "xrecsys_two_tower_home_only": _make_cfg(
+        {**_home_retrieval_base(), **_HOME_RETRIEVAL_H100_OVERRIDES},
+        user_vocab_size=0,
+        item_vocab_size=0,
+        item_hash_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+    ),
+    "xrecsys_two_tower_home_only_gb300": _make_cfg(
+        {**_home_retrieval_base(), **_HOME_RETRIEVAL_GB300_OVERRIDES},
         user_vocab_size=0,
         item_vocab_size=0,
         item_hash_vocab_size=100_000_000,
@@ -427,6 +661,9 @@ MODEL_CFGS = {
             "dp": 1,
             "total_samples": 1e11,
             "learning_rate": 2e-3,
+            "qk_norm": True,
+            "attn_logit_cap": -1,
+            "right_anchored_rope": True,
             "attn_impl": "pallas_ranker_attn",
             "enable_candidate_tower_linear_proj": True,
             "apply_u2u_and_i2i_loss": False,
@@ -497,6 +734,9 @@ for config in configs:
     use_user_features = _has_user_features_token(mparams)
 
     dataset = _make_dataset(mparams, dataset_type, hash_table, config_name)
+    train_topic_name = mparams.get("train_topic_name")
+    if train_topic_name is not None and dataset_type == "rust_kafka":
+        dataset = replace(dataset, topic_name=train_topic_name)
     evals = []
     for _build_evals in config_registry.RETRIEVAL_EVAL_BUILDERS:
         evals += _build_evals(mparams, dataset, _has_user_features_token)
@@ -537,6 +777,7 @@ for config in configs:
     positive_actions = mparams.get(
         "positive_actions", RecsysTwoTowerModelConfig.get_positive_actions()
     )
+    head_names = mparams.get("head_names", ["home"])
     hard_negative_actions = mparams.get(
         "hard_negative_actions", RecsysTwoTowerModelConfig.get_hard_negative_actions()
     )
@@ -584,19 +825,81 @@ for config in configs:
         precision_level=2,
         reuse_run_id=False,
         evals=evals,
+        split_home_checkpoint=mparams.get("split_home_checkpoint", False),
         eval_every_n=mparams.get("eval_every_n", 1000),
+        dense_params_ema_decay=mparams.get(
+            "dense_params_ema_decay", RecsysTrainer.dense_params_ema_decay
+        ),
+        dense_params_ema_in_checkpoint=mparams.get(
+            "dense_params_ema_in_checkpoint", RecsysTrainer.dense_params_ema_in_checkpoint
+        ),
         model_config=RecsysTwoTowerModelConfig(
             num_global_negatives_per_example=mparams["num_global_negatives_per_example"],
             debug_mode=False,
             apply_u2u_and_i2i_loss=mparams.get("apply_u2u_and_i2i_loss", False),
+            use_history_segment_ids=mparams.get("use_history_segment_ids", False),
             positive_actions=positive_actions,
             hard_negative_actions=hard_negative_actions,
             soft_negative_actions=soft_negative_actions,
             logq_correction_scale=mparams.get(
                 "logq_correction_scale", RecsysTwoTowerModelConfig.logq_correction_scale
             ),
+            fixed_temperature=mparams.get(
+                "fixed_temperature", RecsysTwoTowerModelConfig.fixed_temperature
+            ),
+            own_negative_logit_offset=mparams.get(
+                "own_negative_logit_offset", RecsysTwoTowerModelConfig.own_negative_logit_offset
+            ),
+            positive_count_user_weight_power=mparams.get(
+                "positive_count_user_weight_power",
+                RecsysTwoTowerModelConfig.positive_count_user_weight_power,
+            ),
+            mask_in_batch_false_negatives=mparams.get(
+                "mask_in_batch_false_negatives",
+                RecsysTwoTowerModelConfig.mask_in_batch_false_negatives,
+            ),
+            negative_pool_rows=mparams.get(
+                "negative_pool_rows", RecsysTwoTowerModelConfig.negative_pool_rows
+            ),
+            user_query_heads=mparams.get(
+                "user_query_heads", RecsysTwoTowerModelConfig.user_query_heads
+            ),
+            user_query_head_init_std=mparams.get(
+                "user_query_head_init_std", RecsysTwoTowerModelConfig.user_query_head_init_std
+            ),
+            mol_item_components=mparams.get(
+                "mol_item_components", RecsysTwoTowerModelConfig.mol_item_components
+            ),
+            mol_item_adapter_rank=mparams.get(
+                "mol_item_adapter_rank", RecsysTwoTowerModelConfig.mol_item_adapter_rank
+            ),
+            mol_gate_hidden=mparams.get(
+                "mol_gate_hidden", RecsysTwoTowerModelConfig.mol_gate_hidden
+            ),
+            mol_conditioned_gate=mparams.get(
+                "mol_conditioned_gate", RecsysTwoTowerModelConfig.mol_conditioned_gate
+            ),
+            mol_train_user_chunk=mparams.get(
+                "mol_train_user_chunk", RecsysTwoTowerModelConfig.mol_train_user_chunk
+            ),
+            mol_fused_gate=mparams.get("mol_fused_gate", RecsysTwoTowerModelConfig.mol_fused_gate),
+            mol_eval_user_chunk=mparams.get(
+                "mol_eval_user_chunk", RecsysTwoTowerModelConfig.mol_eval_user_chunk
+            ),
+            mol_serving_kernel=mparams.get(
+                "mol_serving_kernel", RecsysTwoTowerModelConfig.mol_serving_kernel
+            ),
+            mol_side_table_in_checkpoint=mparams.get(
+                "mol_side_table_in_checkpoint",
+                RecsysTwoTowerModelConfig.mol_side_table_in_checkpoint,
+            ),
             user_features=user_features_config,
             checkpoint_dataset_names=checkpoint_dataset_names,
+            split_home_checkpoint=mparams.get("split_home_checkpoint", False),
+            cold_start_max_age_seconds=mparams.get(
+                "cold_start_max_age_seconds",
+                RecsysTwoTowerModelConfig.cold_start_max_age_seconds,
+            ),
             immersive_positive_actions=mparams.get(
                 "immersive_positive_actions",
                 RecsysTwoTowerModelConfig.__dataclass_fields__[
@@ -615,8 +918,36 @@ for config in configs:
                     "immersive_soft_negative_actions"
                 ].default_factory(),
             ),
+            ld_positive_actions=mparams.get(
+                "ld_positive_actions",
+                RecsysTwoTowerModelConfig.__dataclass_fields__[
+                    "ld_positive_actions"
+                ].default_factory(),
+            ),
+            ld_hard_negative_actions=mparams.get(
+                "ld_hard_negative_actions",
+                RecsysTwoTowerModelConfig.__dataclass_fields__[
+                    "ld_hard_negative_actions"
+                ].default_factory(),
+            ),
+            ld_soft_negative_actions=mparams.get(
+                "ld_soft_negative_actions",
+                RecsysTwoTowerModelConfig.__dataclass_fields__[
+                    "ld_soft_negative_actions"
+                ].default_factory(),
+            ),
+            tweet_click_positive_actions=mparams.get(
+                "tweet_click_positive_actions",
+                RecsysTwoTowerModelConfig.__dataclass_fields__[
+                    "tweet_click_positive_actions"
+                ].default_factory(),
+            ),
             head_dataset_mapping=mparams.get("head_dataset_mapping", None),
-            head_names=mparams.get("head_names", ["home"]),
+            head_names=head_names,
+            w_fav=mparams.get("w_fav", 1.0),
+            w_ld=mparams.get("w_ld", 0.0),
+            w_tweet_click=mparams.get("w_tweet_click", 0.0),
+            objective_head_weights=mparams.get("objective_head_weights", ""),
             user_tower_config=RecsysAggregatedModelConfig(
                 candidate_seq_len=mparams["candidate_seq_len"],
                 pad_token=PAD_TOKEN,
@@ -633,6 +964,7 @@ for config in configs:
                 user_features=user_features_config,
                 feature_prep_enabled=mparams.get("feature_prep_enabled", False),
                 feature_prep=_make_feature_prep_config(mparams, scale_config),
+                continuous_metrics_mae_mean=mparams.get("continuous_metrics_mae_mean", False),
                 num_continuous_actions=mparams["num_continuous_actions"],
                 use_user_embedding=use_user_embedding,
                 use_post_embedding=mparams.get("use_post_embedding", True),
@@ -642,6 +974,12 @@ for config in configs:
                 sid_codebook_size=mparams.get("sid_codebook_size", 1024),
                 sid_hash_level=mparams.get("sid_hash_level", False),
                 sid_cross_attn=mparams.get("sid_cross_attn", False),
+                sid_prefix2_embed_dim=mparams.get(
+                    "sid_prefix2_embed_dim", RecsysAggregatedModelConfig.sid_prefix2_embed_dim
+                ),
+                sid_prefix3_embed_dim=mparams.get(
+                    "sid_prefix3_embed_dim", RecsysAggregatedModelConfig.sid_prefix3_embed_dim
+                ),
                 context_features=ContextFeaturesConfig(
                     enabled=mparams.get("enable_context_features", True),
                     categorical_features=[
@@ -710,14 +1048,21 @@ for config in configs:
             ),
         ),
         bs_per_device=mparams["bs_per_device"],
+        num_microbatch=mparams.get("num_microbatch", 1),
+        use_async_emb=mparams.get("use_async_emb", False),
+        use_row_emb=mparams.get("use_row_emb", False),
+        overlap_step_host_work=mparams.get("overlap_step_host_work", False),
         dataset=dataset,
         empty_history_user_dropout_rate=mparams.get("empty_history_user_dropout_rate", 0.0),
+        eval_full_history=mparams.get("eval_full_history", False),
         seqpack_distribution=mparams.get("seqpack_distribution"),
         parallel_config=ParallelConfig(
             ep=mparams["ep"],
             dp=mparams["dp"],
         ),
-        optim_config=OptimConfig(
+        optim_config=copy.deepcopy(mparams["optim_config"])
+        if "optim_config" in mparams
+        else RecsysDenseOptimConfig(
             optim="adam",
             weight_decay=1e-3,
             b1=0.95,
@@ -726,14 +1071,16 @@ for config in configs:
         lr_schedule_in_samples_config=ConstantSampleSchedule(
             learning_rate=mparams["learning_rate"],
         ),
-        emb_optim_config=RecsysEmbeddingOptimConfig(
+        emb_optim_config=copy.deepcopy(mparams["emb_optim_config"])
+        if "emb_optim_config" in mparams
+        else RecsysEmbeddingOptimConfig(
             rowwise_adagrad=RecsysRowwiseAdagradConfig(
                 learning_rate=mparams.get("emb_learning_rate", 0.1),
             ),
         ),
         max_steps=int(mparams["total_samples"] / mparams["base_batch_size"]) - 100,
         max_samples=None,
-        checkpoint_config=CheckpointConfig(
+        checkpoint_config=RecsysCheckpointConfig(
             from_checkpoint=True,
             checkpoint_every_n=300,
             checkpoint_keep_every_nth=100,

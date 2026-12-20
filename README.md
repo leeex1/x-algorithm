@@ -4,7 +4,13 @@ This repository contains the core code that determines which posts a viewer sees
 
 ## Table of Contents
 
-- [Latest update](#latest-update--august-13th-2026)
+- [Notable Updates](#notable-updates)
+  - [October 26th, 2026](#october-26th-2026)
+  - [October 13th, 2026](#october-13th-2026)
+  - [October 8th, 2026](#october-8th-2026)
+  - [September 18th, 2026](#september-18th-2026)
+  - [August 14th, 2026](#august-14th-2026)
+  - [August 13th, 2026](#august-13th-2026)
 - [Overview](#overview)
 - [System Architecture](#system-architecture)
   - [Request Path](#request-path)
@@ -23,7 +29,32 @@ This repository contains the core code that determines which posts a viewer sees
 
 
 
-## Latest update — August 13th, 2026
+## Notable Updates
+
+### October 26th, 2026
+
+- **Brazil 2026 Elections filter removed.** With the 2026 Brazilian elections over, we have removed `Brazil2026ElectionFilter` from For You. Posts from the accounts it covered are no longer filtered out because of it. See the [August 14th, 2026](#august-14th-2026) update for what the filter did.
+
+### October 13th, 2026
+
+- ***Retrieval trained to surface posts people read all the way through.*** [Phoenix retrieval](phoenix/xrex/models/recsys_two_tower_model.py) is now also trained to surface posts that people read all the way through.
+
+### October 8th, 2026
+
+- ***Ranking predicts time spent much better.*** The [Phoenix ranking model](phoenix/xrex/models/recsys_model.py) now does a better job of estimating how long you'll spend on each post: see the [code](phoenix/xrex/models/loss_recsys.py).
+
+### September 18th, 2026
+
+- **[Under the Hood](#under-the-hood-label-transparency-tool).** Reports now include information about whether one's account or posts have had their visibility limited because of required compliance with law(s). For example, you'll be able to see if any of your posts were withheld from showing in a country following a legal demand — and which country.
+
+### August 14th, 2026
+
+Notable updates:
+
+- **How weights work.** There's a common misconception about how weights related to actions (e.g. Like, Share, Block, Report, etc) work in ranking. The weights scale the predicted probabilities of such actions (or predicted continuous values, e.g. dwell time) — they do *not* scale the raw engagement counts, so e.g. it'd be incorrect to see that a report has 468 times higher weight than a like and conclude that e.g. "1 report cancels out 468 likes". The weights are a multiple on your own predicted probability of Liking, Reporting, etc, which is substantially driven by your own behavior. We've [added comments](home-mixer/params/param.rs) [to the code](xai-value-model/scoring.rs) so that LLMs or people reading it are more likely to understand it correctly.
+- **Brazil 2026 Elections.** As [announced by X](https://x.com/XBR/status/2088341967864320507?s=20), in accordance with Brazilian electoral law, For You began running `Brazil2026ElectionFilter`, which removed posts from accounts reported to Brazil's Electoral Court for the 2026 election, unless the viewer explicitly follows the account. *(Removed after the election; see the [October 26th, 2026](#october-26th-2026) update.)*
+
+### August 13th, 2026
 
 This release:
 
@@ -49,7 +80,7 @@ This update is also paired with a new [**Under the Hood**](#under-the-hood-label
 The For You feed is assembled per request. Posts come from two places:
 
 1. **In-Network** — [`thunder/`](thunder/) keeps recent posts from the accounts a viewer follows in memory
-2. **Out-of-Network** — [`phoenix/`](phoenix/) retrieval and [`simclusters/`](simclusters/) find posts from accounts the viewer does not follow
+2. **Out-of-Network** — [`phoenix/`](phoenix/) retrieval and [`simclusters/`](simclusters/) find posts from accounts the viewer does not follow. [`popular_posts_source`](home-mixer/sources/popular_posts_source.rs) adds a shared list of popular recent posts.
 
 Both are ranked together by the same model. **Phoenix** reads the viewer's recent engagement history and predicts, for each post, how likely the viewer is to take each action on it. Those predictions are combined into one score using weights held in the code — see [Scoring and Ranking](#scoring-and-ranking).
 
@@ -89,7 +120,7 @@ Ranking sets the order. Whether a post can be shown at all is decided separately
 │  │    │ IN-NETWORK                    │ │ OUT-OF-NETWORK                         │    │  │
 │  │    │ <a href="thunder/">Thunder</a>                       │ │ <a href="phoenix/">Phoenix retrieval</a>   retrieval model    │    │  │
 │  │    │   recent posts from the       │ │ <a href="simclusters/">SimClusters</a>         cluster similarity │    │  │
-│  │    │   accounts the viewer follows │ │                                        │    │  │
+│  │    │   accounts the viewer follows │ │ <a href="home-mixer/sources/popular_posts_source.rs">Popular posts</a>       shared list        │    │  │
 │  │    └───────────────────────────────┘ └────────────────────────────────────────┘    │  │
 │  └────────────────────────────────────────────────────────────────────────────────────┘  │
 │                                            ▼                                             │
@@ -109,9 +140,9 @@ Ranking sets the order. Whether a post can be shown at all is decided separately
 │  ┌────────────────────────────────────────────────────────────────────────────────────┐  │
 │  │ 5. SCORING                                                                         │  │
 │  │    <a href="home-mixer/scorers/phoenix_scorer.rs">PhoenixScorer</a>   a probability for each action the viewer might take             │  │
-│  │    <a href="home-mixer/scorers/ranking_scorer.rs">RankingScorer</a>   weighted sum, then repeated-author decay, an                    │  │
+│  │    <a href="home-mixer/scorers/value_model.rs">RankingScorer</a>   weighted sum, then repeated-author decay, an                    │  │
 │  │                    out-of-network discount, a new-author boost                     │  │
-│  │    <a href="home-mixer/scorers/vm_ranker.rs">VMRanker</a>        calls the reranking service in <a href="vm-ranker/">vm-ranker/</a>                       │  │
+│  │    <a href="home-mixer/scorers/vm_ranker.rs">VMRanker</a>        calls the scoring/reranking service in <a href="vm-ranker/">vm-ranker/</a>               │  │
 │  └────────────────────────────────────────────────────────────────────────────────────┘  │
 │                                            ▼                                             │
 │  ┌────────────────────────────────────────────────────────────────────────────────────┐  │
@@ -176,6 +207,7 @@ Stages can be switched on and off individually, with defaults in [`home-mixer/pa
 │                                                                                          │
 │    <a href="abuse-enforcement-service/">abuse-enforcement-service/</a>  reads model scores about an account. Its                  │
 │       rules label the account or its posts, challenge it, or suspend it.                 │
+│       It does not re-apply an action overturned on appeal (<a href="abuse-ledger-service/">abuse-ledger-service/</a>).       │
 │                                                                                          │
 │    <a href="safety-label-user-agg/">safety-label-user-agg/</a>  labels an account for what its posts collected.               │
 │                                                                                          │
@@ -187,9 +219,10 @@ Stages can be switched on and off individually, with defaults in [`home-mixer/pa
                                              ▼
 ┌───────────────────  4. VISIBILITY FILTERING   <a href="visibility-filtering/">visibility-filtering/</a>  ────────────────────┐
 │                                                                                          │
-│    for each post and viewer, one of three answers:                                       │
+│    for each post and viewer, one of four answers:                                        │
 │                                                                                          │
 │       ALLOW          show the post normally                                              │
+│       NOTICE         show the post with a notice attached to it                          │
 │       INTERSTITIAL   show it behind an interstitial the viewer can tap                   │
 │                      through, e.g. for adult or graphic media                            │
 │       DROP           do not show it                                                      │
@@ -210,6 +243,8 @@ Stages can be switched on and off individually, with defaults in [`home-mixer/pa
 │               itself dropped                                                             │
 │    interstitial  ──►  the post stays in the feed; nothing in this                        │
 │               repository draws the interstitial                                          │
+│    notice  ──►  the post stays in the feed; nothing in this                              │
+│               repository draws the notice                                                │
 │                                                                                          │
 └──────────────────────────────────────────────────────────────────────────────────────────┘
 </pre>
@@ -236,11 +271,12 @@ Stages can be switched on and off individually, with defaults in [`home-mixer/pa
 ### Candidate Sources
 
 
-| Component                        | What it does                                                                                              |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| [`thunder/`](thunder/)           | Holds recent posts in memory as they are published, and returns those from the accounts a viewer follows. |
-| [`phoenix/`](phoenix/) retrieval | Embeds the viewer and each post as vectors, and returns the posts nearest the viewer.                     |
-| [`simclusters/`](simclusters/)   | Clusters accounts and posts by who engages with what, then uses the clusters to find candidates.          |
+| Component                                                               | What it does                                                                                              |
+| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| [`thunder/`](thunder/)                                                  | Holds recent posts in memory as they are published, and returns those from the accounts a viewer follows. |
+| [`phoenix/`](phoenix/) retrieval                                        | Embeds the viewer and each post as vectors, and returns the posts nearest the viewer.                     |
+| [`simclusters/`](simclusters/)                                          | Clusters accounts and posts by who engages with what, then uses the clusters to find candidates.          |
+| [`popular_posts_source.rs`](home-mixer/sources/popular_posts_source.rs) | A shared list of popular recent posts, initially from the most-followed active accounts.                                     |
 
 
 
@@ -262,7 +298,7 @@ Stages can be switched on and off individually, with defaults in [`home-mixer/pa
 | Component                      | What it does                                                                                                                                                                                    |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`phoenix/`](phoenix/) ranking | Predicts how likely the viewer is to take each action on each post. Training and serving code, in JAX with a Rust serving layer.                                                                |
-| [`vm-ranker/`](vm-ranker/)     | The service `VMRanker` calls once posts are scored. It reorders them with a determinantal point process over their embeddings, giving up a little score for less similarity between neighbours. |
+| [`vm-ranker/`](vm-ranker/)     | The service `VMRanker` calls to score and rerank posts: applies user debiasing, computes the weighted value-model score, and reorders candidates with DPP over their embeddings. |
 
 
 
@@ -296,9 +332,11 @@ These produce the scores and labels that Visibility Filtering reads.
 | [`botmaker/`](botmaker/)                                       | That rule engine: the language rules are written in, its compiler, and its runtime.                                                                                                                           |
 | [`botmaker-rules/`](botmaker-rules/)                           | The rules `scarecrow` loads. To reduce the risk of gaming to circumvent these systems, some rules aren't currently in this repository.                                                                        |
 | [`abuse-enforcement-service/`](abuse-enforcement-service/)     | Acts on model scores about an account rather than on events: labels it or its posts, challenges it, or suspends it.                                                                                           |
+| [`abuse-ledger-service/`](abuse-ledger-service/)               | Answers whether an account has an active appeal hold: when an enforcement is overturned on appeal, `abuse-enforcement-service` does not re-apply that action for a fixed period, set per appeal queue.        |
 | [`safety-label-user-agg/`](safety-label-user-agg/)             | Labels an account for what its posts collected.                                                                                                                                                               |
 | [`visibility-filtering-client/`](visibility-filtering-client/) | The client callers use to reach visibility filtering, and the post safety-label types it answers with.                                                                                                        |
-| [`under-the-hood/`](under-the-hood/)                           | Builds the per-account [Under the Hood](#under-the-hood-label-transparency-tool) report: daily jobs collect the labels applied to an account and its posts, which the serving layer aggregates over a period. |
+| [`under-the-hood/`](under-the-hood/)                           | Builds the per-account [Under the Hood](#under-the-hood-label-transparency-tool) report: daily jobs collect the labels applied to an account and its posts, which the serving layer aggregates over a period, and displays as a [page](under-the-hood/jetfuel/) or JSON file. |
+| [`takedowns/`](takedowns/)                                     | Produces the takedown-reason list that [`rules/context.rs`](visibility-filtering/rules/context.rs) applies: the tweet entity service merges a post's own reasons with its author's account-level ones. |
 
 
 ---
@@ -316,7 +354,7 @@ Phoenix predicts a probability for each action:
 ```
 Engagement    favorite · reply · repost · quote · share · share via DM · share via copy link
 Clicks        post · profile · link · photo expand · video open · quoted post
-Attention     video quality view · dwell · dwell time · click dwell time · active seconds
+Attention     video quality view · dwell · dwell time · click dwell time · video continuation seconds · profile visit seconds
 Author        follow author
 Negative      not interested · mute author · block author · report · not dwelled
 ```
@@ -327,7 +365,9 @@ Negative      not interested · mute author · block author · report · not dwe
 Final Score = Σ (weight_i × P(action_i))
 ```
 
-Positive actions carry positive weights, negative actions negative ones. The weights are in [`home-mixer/params/param.rs`](home-mixer/params/param.rs); the arithmetic is in [`home-mixer/scorers/ranking_scorer.rs`](home-mixer/scorers/ranking_scorer.rs).
+Positive actions carry positive weights, negative actions negative ones. The weights live in [`vm-ranker/params.rs`](vm-ranker/params.rs) (used by the `vm-ranker` scoring/reranking service) and [`home-mixer/params/param.rs`](home-mixer/params/param.rs) (used by `home-mixer`'s local fallback scorer); the shared arithmetic is in [`xai-value-model/scoring.rs`](xai-value-model/scoring.rs).
+
+There is a common misconception to be aware of about the weights: they scale the predicted probabilities (or predicted continuous values, e.g. dwell time) — they do *not* scale the raw engagement counts, so e.g. it'd be incorrect to see that a report has 468 times higher weight than a like and conclude that e.g. "1 report cancels out 468 likes". The weights are a multiple on your own predicted probability of Liking, Reporting, etc, which is substantially driven by your own behavior.
 
 Three adjustments follow:
 
@@ -335,7 +375,7 @@ Three adjustments follow:
 - **Out-of-Network Discount**: posts from accounts the viewer does not follow are multiplied by a factor below 1, as are replies and reposts from accounts the viewer does follow.
 - **New-Author Boost**: posts from authors whose impressions are below a threshold are lifted toward a target position.
 
-`VMRanker` then calls [`vm-ranker/`](vm-ranker/), a separate service that reorders the result.
+`VMRanker` calls [`vm-ranker/`](vm-ranker/), a separate service that applies user debiasing, computes the value-model score (using the same shared [`xai-value-model/scoring.rs`](xai-value-model/scoring.rs) arithmetic when `ComputeValueModel` is enabled), and reorders the result with DPP.
 
 ### Filtering
 
@@ -361,6 +401,7 @@ Three adjustments follow:
 | `TopicIdsFilter`                  | Posts outside the requested topics, and posts in excluded topics                                  |
 | `NewUserMinEngagementFilter`      | For new accounts, out-of-network posts below an engagement threshold                              |
 | `InventoryHoldoutFilter`          | A configured percentage of posts, chosen deterministically per post and viewer                    |
+| `FavHoldoutFilter`                | A percentage of posts set by each post's like count, chosen deterministically per post and viewer |
 
 
 Already-seen posts are handled twice over: `ThunderSource` is passed the list and leaves them out, the other sources are not, so their repeats are caught by the filters above.
@@ -388,7 +429,7 @@ Two things to know about how the rules run:
 
 As we work to improve the algorithm we regularly run experiments on a small percentage of timeline traffic. Our aim is for experiments running at a notable share of traffic — e.g. 10% or more — to be visible in this repository.
 
-To enable experimentation, many tunable values are read from a configuration system rather than written into the code. To help people understand the production defaults, we run cron scripts that set the defaults in this repository's code to be the primary production values, for example in [`home-mixer/params/param.rs`](home-mixer/params/param.rs).
+To enable experimentation, many tunable values are read from a configuration system rather than written into the code. To help people understand the production defaults, we run cron scripts that set the defaults in this repository's code to be the primary production values, for example in [`home-mixer/params/param.rs`](home-mixer/params/param.rs) and [`vm-ranker/params.rs`](vm-ranker/params.rs).
 
 [`docs/BIDIRECTIONAL_BOOST_CHANGE.md`](docs/BIDIRECTIONAL_BOOST_CHANGE.md) follows a widely-discussed timeline change, exemplifying what you would see as a param value changes over time.
 
@@ -426,7 +467,7 @@ The focus of the repository is transparency into the code that affects post visi
 
 We're piloting a new transparency tool that lets people see aggregate statistics about the visibility-impacting labels on their account and posts. Paired with the code in this repository, we believe this gives people valuable insight into the visibility of their posts.
 
-The tool is [available here](https://x.com/i/under_the_hood) — we'll be shaping it based on your feedback and expanding availability over time. The jobs and serving code that build the report are in [`under-the-hood/`](under-the-hood/).
+The tool is [available here](https://x.com/i/jf/under_the_hood) — we'll be shaping it based on your feedback and expanding availability over time. The jobs and serving code that build the report are in [`under-the-hood/`](under-the-hood/). The page that renders it is in [`under-the-hood/jetfuel/`](under-the-hood/jetfuel/).
 
 ---
 

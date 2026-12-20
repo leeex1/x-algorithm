@@ -1,5 +1,7 @@
+use crate::candidate_hydrators::phoenix_reply_ancestors_hydrator::is_phoenix_home_retrieval;
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
+use crate::params::{EnablePhoenixOonReplies, PhoenixOonRepliesRootOnly};
 use xai_candidate_pipeline::filter::{Filter, FilterResult};
 
 pub struct OONRetweetReplyFilter;
@@ -7,17 +9,23 @@ pub struct OONRetweetReplyFilter;
 impl Filter<ScoredPostsQuery, PostCandidate> for OONRetweetReplyFilter {
     fn filter(
         &self,
-        _query: &ScoredPostsQuery,
+        query: &ScoredPostsQuery,
         candidates: Vec<PostCandidate>,
     ) -> FilterResult<PostCandidate> {
-        let (removed, kept): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|c| {
+        let allow_phoenix_oon_replies = query.params.get(EnablePhoenixOonReplies);
+        let root_only = query.params.get(PhoenixOonRepliesRootOnly);
+        FilterResult::partition(candidates, |c| {
             let is_reply = c.in_reply_to_tweet_id.is_some();
             let is_retweet = c.retweeted_tweet_id.is_some();
-            (c.in_network == Some(false) && (is_retweet || is_reply))
-                || (is_reply && c.ancestors.is_empty())
-        });
-
-        FilterResult { kept, removed }
+            let replies_to_root =
+                c.conversation_id.is_some() && c.in_reply_to_tweet_id == c.conversation_id;
+            let oon_reply_dropped = is_reply
+                && !(allow_phoenix_oon_replies
+                    && is_phoenix_home_retrieval(c)
+                    && (!root_only || replies_to_root));
+            !((c.in_network == Some(false) && (is_retweet || oon_reply_dropped))
+                || (is_reply && c.ancestors.is_empty()))
+        })
     }
 }
 
@@ -72,7 +80,7 @@ mod tests {
     async fn integrates_with_in_network_hydrator() {
         use crate::candidate_hydrators::in_network_candidate_hydrator::InNetworkCandidateHydrator;
         use crate::models::user_features::UserFeatures;
-        use xai_candidate_pipeline::hydrator::Hydrator;
+        use xai_candidate_pipeline::hydrator::TwoPhaseHydrator;
 
         let query = ScoredPostsQuery {
             user_id: 1,
@@ -107,10 +115,8 @@ mod tests {
         ];
 
         let hydrator = InNetworkCandidateHydrator;
-        let hydrated = hydrator.hydrate(&query, &candidates).await;
-        for (c, h) in candidates.iter_mut().zip(hydrated) {
-            hydrator.update(c, h.expect("hydrate ok"));
-        }
+        let fetched = hydrator.fetch(&query, &candidates).await.expect("fetch ok");
+        hydrator.apply(&query, &mut candidates, fetched);
         assert_eq!(candidates[0].in_network, Some(false));
         assert_eq!(candidates[1].in_network, Some(false));
         assert_eq!(candidates[2].in_network, Some(true));

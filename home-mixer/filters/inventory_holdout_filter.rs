@@ -28,7 +28,7 @@ impl PostKind {
 pub struct InventoryHoldoutFilter;
 
 impl InventoryHoldoutFilter {
-    fn holdout_bucket(post_id: u64, viewer_id: u64) -> u64 {
+    pub(crate) fn holdout_bucket(post_id: u64, viewer_id: u64) -> u64 {
         let mut z = post_id
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(
@@ -43,7 +43,7 @@ impl InventoryHoldoutFilter {
         z % 100
     }
 
-    fn is_held_out(post_id: u64, viewer_id: u64, percent: u32) -> bool {
+    pub(crate) fn is_held_out(post_id: u64, viewer_id: u64, percent: u32) -> bool {
         Self::holdout_bucket(post_id, viewer_id) < percent as u64
     }
 }
@@ -66,16 +66,14 @@ impl Filter<ScoredPostsQuery, PostCandidate> for InventoryHoldoutFilter {
         let replies_pct = query.params.get(InventoryHoldoutRepliesPercent).min(100);
         let retweets_pct = query.params.get(InventoryHoldoutRetweetsPercent).min(100);
 
-        let (removed, kept): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|c| {
+        FilterResult::partition(candidates, |c| {
             let percent = match PostKind::of(c) {
                 PostKind::Original => originals_pct,
                 PostKind::Reply => replies_pct,
                 PostKind::Retweet => retweets_pct,
             };
-            Self::is_held_out(c.get_original_tweet_id(), viewer_id, percent)
-        });
-
-        FilterResult { kept, removed }
+            !Self::is_held_out(c.get_original_tweet_id(), viewer_id, percent)
+        })
     }
 }
 

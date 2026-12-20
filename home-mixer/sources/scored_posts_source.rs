@@ -11,6 +11,10 @@ pub struct ScoredPostsSource {
 
 #[async_trait]
 impl Source<ScoredPostsQuery, FeedItem> for ScoredPostsSource {
+    fn enable(&self, query: &ScoredPostsQuery) -> bool {
+        !query.is_ads_only_timeline()
+    }
+
     async fn source(&self, query: &ScoredPostsQuery) -> Result<Vec<FeedItem>, String> {
         let output = self
             .scored_posts_server
@@ -18,15 +22,15 @@ impl Source<ScoredPostsQuery, FeedItem> for ScoredPostsSource {
             .await
             .map_err(|e| format!("ScoredPostsSource: {e}"))?;
 
-        let feed_items = output
-            .scored_posts
-            .into_iter()
-            .map(|post| FeedItem {
-                position: 0,
-                item: Some(feed_item::Item::Post(post)),
-            })
-            .collect();
+        let posts = output.scored_posts.into_iter().map(|post| FeedItem {
+            position: 0,
+            item: Some(feed_item::Item::Post(post)),
+        });
+        let video_carousel = output.video_carousel.map(|carousel| FeedItem {
+            position: 0,
+            item: Some(feed_item::Item::VideoCarousel(carousel)),
+        });
 
-        Ok(feed_items)
+        Ok(posts.chain(video_carousel).collect())
     }
 }

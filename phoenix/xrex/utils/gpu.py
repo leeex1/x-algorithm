@@ -8,8 +8,12 @@ import subprocess
 from ctypes import byref, c_int, c_size_t
 from enum import Enum
 from functools import cache
+from typing import TYPE_CHECKING
 
 from xrex.utils import cluster
+
+if TYPE_CHECKING:
+    import jax
 
 logger = logging.getLogger(__name__)
 rank_logger = logging.getLogger("rank")
@@ -129,6 +133,17 @@ def peak_tflops() -> float:
     return _GPU_ARCH_TO_PEAK_TFLOPS[gpu]
 
 
+def cuda_compute_capability(device: "jax.Device") -> tuple[int, int] | None:
+    if device.platform != "gpu":
+        return None
+    major, minor = device.compute_capability.split(".")
+    return int(major), int(minor)
+
+
+def bf16_arithmetic_is_native(device: "jax.Device") -> bool:
+    return (cuda_compute_capability(device) or (0, 0)) >= (9, 0)
+
+
 _NUM_PHYSICAL_DEVICES_PER_NODE = {
     GpuArch.CPU: 1,
     GpuArch.H100: 8,
@@ -159,6 +174,25 @@ NUM_PHYSICAL_DEVICES_PER_NODE = num_physical_devices_per_node()
 def _read_sysfs(path: str) -> str:
     with open(path) as f:
         return f.read()
+
+
+def _parse_cpulist(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in filter(None, text.strip().split(",")):
+        lo, _, hi = part.partition("-")
+        cpus.update(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def schedulable_cpus(*nodes: int) -> set[int]:
+    cpus: set[int] = set()
+    for node in nodes:
+        cpus |= _parse_cpulist(_read_sysfs(f"/sys/devices/system/node/node{node}/cpulist"))
+    try:
+        isolated = _parse_cpulist(_read_sysfs("/sys/devices/system/cpu/isolated"))
+    except FileNotFoundError:
+        isolated = set()
+    return cpus - isolated
 
 
 @cache
@@ -259,8 +293,18 @@ def pin_process_to_local_numa(gpu_index: int | str) -> None:
     try:
         import numa
 
-        numa.schedule.run_on_nodes(node)
         numa.memory.set_membind_nodes(node)
-        rank_logger.info(f"NUMA pin: gpu {gpu_index} -> node {node} (cpu affinity + membind)")
     except Exception as e:
-        rank_logger.warning(f"NUMA pin: failed to bind gpu {gpu_index} to node {node} ({e})")
+        rank_logger.warning(f"NUMA pin: failed to membind gpu {gpu_index} to node {node} ({e})")
+        return
+    try:
+        cpus = schedulable_cpus(node)
+        if not cpus:
+            rank_logger.warning(f"NUMA pin: node {node} has no non-isolated CPUs; membind only")
+            return
+        os.sched_setaffinity(0, cpus)
+        rank_logger.info(f"NUMA pin: gpu {gpu_index} -> node {node} ({len(cpus)} cpus + membind)")
+    except Exception as e:
+        rank_logger.warning(
+            f"NUMA pin: gpu {gpu_index} membind to node {node} ok, CPU affinity failed ({e})"
+        )

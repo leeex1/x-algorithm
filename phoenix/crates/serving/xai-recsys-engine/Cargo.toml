@@ -13,6 +13,7 @@ path = "src/bin/checkpoint_server.rs"
 rdma-tests = []
 
 [dependencies]
+anyhow = { workspace = true }
 arrow = { workspace = true }
 async-trait = { workspace = true }
 autometrics = { workspace = true }
@@ -33,9 +34,10 @@ url = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 lazy_static = { workspace = true }
-libc = { workspace = true }
 log = { workspace = true }
+moka = { workspace = true, features = ["future"] }
 md5 = { workspace = true }
+libc = { workspace = true }
 memmap2 = { workspace = true }
 murmur3 = { workspace = true }
 nix = { workspace = true, features = ["fs", "uio"] }
@@ -64,11 +66,15 @@ xai-recsys-proto = { workspace = true }
 xai-recsys-server = { workspace = true }
 xai-recsys-sid-proto = { workspace = true }
 xai-recsys-mm-server = { workspace = true }
+xai-o2 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ibverbs = { workspace = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
+serial_test = { workspace = true }
+tempfile = { workspace = true }
 tokio-stream = { workspace = true }
 
 [lints]

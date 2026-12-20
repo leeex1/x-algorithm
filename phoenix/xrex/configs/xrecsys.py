@@ -11,14 +11,22 @@ from xrex.data.parquet_recsys import (
     PhoenixDataset,
     PhoenixToyDataset,
 )
+from xrex.data.recsys.ad_side_ids import AD_SIDE_DEFAULT_FIELDS
 from xrex.data.recsys.constants import continuous_action_type_map
-from xrex.data.recsys.feature_config import CategoricalFeature
+from xrex.data.recsys.feature_config import (
+    WEB_CONV_TRACKING_INTEGRATION_CARDINALITY,
+    CategoricalFeature,
+)
 from xrex.data.recsys.recsys_batch import EMBEDDING_CONFIG
 from xrex.data.recsys.sequence_packing import BetaLengthDistribution
+from xrex.models.fp8 import Fp8Gemms
+from xrex.models.page_critic_only import PAGE_CRITIC_ONLY_PARAM_REGEX, PageCriticOnlyConfig
+from xrex.models.page_rl import PAGE_PARAM_REGEX, PageRlConfig
 from xrex.models.recsys_attention import RecsysAttentionConfig
 from xrex.models.recsys_embedding import HashKeys, HashTable
 from xrex.models.recsys_feature_prep import FeaturePrepConfig
 from xrex.models.recsys_model import (
+    MATCHED_WORD_FRACTION_NUM_BUCKETS,
     POST_AGE_MAX_MINUTES,
     CategoricalFeatureConfig,
     ContextFeaturesConfig,
@@ -26,16 +34,16 @@ from xrex.models.recsys_model import (
     NormConfig,
     RecsysAggregatedModelConfig,
     UserFeaturesConfig,
+    search_candidate_feature_configs,
 )
 from xrex.models.scaling import ScaleConfig
 from xrex.models.transformer import FeedForwardConfig, RematType, TransformerConfig
-from xrex.optimizers.optim import OptimConfig
 from xrex.optimizers.recsys.config import RecsysEmbeddingOptimConfig
+from xrex.optimizers.recsys.dense_optim import RecsysDenseOptimConfig
 from xrex.optimizers.recsys.rowwise_adagrad import RecsysRowwiseAdagradConfig
 from xrex.optimizers.schedule import ConstantSampleSchedule
 from xrex.train.parallel_config import ParallelConfig
-from xrex.train.trainer import CheckpointConfig
-from xrex.train.trainer_recsys import RecsysTrainer
+from xrex.train.trainer_recsys import RecsysCheckpointConfig, RecsysTrainer
 
 PAD_TOKEN = 0
 INPUT_VOCAB_K = 512
@@ -87,6 +95,12 @@ def _make_feature_prep_config(mparams: dict, scale_config: ScaleConfig) -> Featu
         sid_codebook_size=mparams.get("sid_codebook_size", 1024),
         sid_hash_level=mparams.get("sid_hash_level", False),
         sid_cross_attn=mparams.get("sid_cross_attn", False),
+        sid_embedding_mode=mparams.get("sid_embedding_mode", "learned"),
+        sid_decoder_path=mparams.get("sid_decoder_path", ""),
+        sid_recon_rows_per_decoder_pass=mparams.get("sid_recon_rows_per_decoder_pass", 16384),
+        sid_recon_decoder_params=mparams.get("sid_recon_decoder_params", False),
+        sid_recon_remat=mparams.get("sid_recon_remat", False),
+        enable_stale_post=mparams.get("enable_stale_post", False),
     )
 
     if "feature_prep" in mparams:
@@ -142,7 +156,9 @@ def _make_cfg(
     )
 
     input_vocab_size = _round_up_to_multiple(input_vocab_size, INPUT_VOCAB_K)
-    output_vocab_size = _round_up_to_multiple(ACTION_TYPE_MAP_LEN, OUTPUT_VOCAB_K)
+    output_vocab_size = cfg.get("output_vocab_size") or _round_up_to_multiple(
+        ACTION_TYPE_MAP_LEN, OUTPUT_VOCAB_K
+    )
     num_continuous_actions = _round_up_to_multiple(
         len(continuous_action_type_map), CONTINUOUS_ACTION_TYPE_MAP_LEN
     )
@@ -193,6 +209,10 @@ def _make_dataset(
 
     _use_post_sid = mparams.get("use_post_sid", False)
     _sid_num_levels = mparams.get("sid_num_levels", 6)
+    _enable_stale_post = mparams.get("enable_stale_post", False)
+    _ads_head_masking = mparams.get("ads_head_masking", False)
+    _ads_pixel_head_masking = mparams.get("ads_pixel_head_masking", False)
+    _ads_late_window_heads = mparams.get("ads_late_window_heads", False)
 
     match dataset_type:
         case "aggregated_kafka":
@@ -209,6 +229,10 @@ def _make_dataset(
                 multimodal_embedding_type=mparams.get("multimodal_embedding_type"),
                 use_post_sid=_use_post_sid,
                 sid_num_levels=_sid_num_levels,
+                enable_stale_post=_enable_stale_post,
+                ads_head_masking=_ads_head_masking,
+                ads_pixel_head_masking=_ads_pixel_head_masking,
+                ads_late_window_heads=_ads_late_window_heads,
             )
         case "toy_dataset":
             return PhoenixToyDataset(
@@ -217,11 +241,16 @@ def _make_dataset(
                 history_seq_len=mparams["history_seq_len"],
                 candidate_seq_len=mparams["candidate_seq_len"],
                 input_vocab_size=mparams["input_vocab_size"],
+                output_vocab_size=mparams["output_vocab_size"],
                 num_continuous_actions=mparams["num_continuous_actions"],
                 num_negatives_per_example=mparams.get("num_negatives_per_example", 1),
                 multimodal_embedding_type=mparams.get("multimodal_embedding_type"),
                 use_post_sid=_use_post_sid,
                 sid_num_levels=_sid_num_levels,
+                enable_stale_post=_enable_stale_post,
+                ads_head_masking=_ads_head_masking,
+                ads_pixel_head_masking=_ads_pixel_head_masking,
+                ads_late_window_heads=_ads_late_window_heads,
             )
         case _:
             raise ValueError(f"Uknown {dataset_type=}, must be one of {DATASET_TYPES}")
@@ -236,6 +265,140 @@ def _sequence_len(mparams, dataset, num_user_prefix_tokens: int) -> int:
     )
 
 
+_HOME_SURFACES = (
+    recsys_pb2.ProductSurface.PRODUCT_SURFACE_HOME_TIMELINE_RANKING,
+    recsys_pb2.ProductSurface.PRODUCT_SURFACE_HOME_TIMELINE_RANKED_FOLLOWING,
+)
+HOME_VIDEO_CONTINUATION_ACTION_INDEX = 3
+HOME_PROFILE_VISIT_SECS_ACTION_INDEX = 0
+
+
+def _home_excursion_loss(
+    action_index: int, metric_name: str, loss_weight: float, condition_action_index: int
+) -> ContinuousActionLossConfig:
+    return ContinuousActionLossConfig(
+        action_index=action_index,
+        metric_name=metric_name,
+        loss_weight=loss_weight,
+        condition_action_index=condition_action_index,
+        loss_type="cread",
+        cread_log_min_threshold=2.0,
+        cread_log_num_thresholds=30,
+        cread_restoration_weight=0.5,
+        cread_restoration_loss="huber",
+        cread_huber_delta_sec=5.0,
+        cread_mask_sentinel_labels=False,
+        product_surfaces=_HOME_SURFACES,
+        norm_config=NormConfig(norm_scale=300.0, use_log=False),
+    )
+
+
+def _home_excursion_losses(mparams) -> list[ContinuousActionLossConfig]:
+    losses = []
+    continuation_weight = mparams.get("home_video_continuation_loss_weight", 0.0)
+    if continuation_weight > 0:
+        losses.append(
+            _home_excursion_loss(
+                HOME_VIDEO_CONTINUATION_ACTION_INDEX,
+                "home-video-continuation-cread",
+                continuation_weight,
+                recsys_pb2.ActionName.CLIENT_TWEET_VIDEO_OPEN,
+            )
+        )
+    profile_weight = mparams.get("home_profile_visit_secs_loss_weight", 0.0)
+    if profile_weight > 0:
+        losses.append(
+            _home_excursion_loss(
+                HOME_PROFILE_VISIT_SECS_ACTION_INDEX,
+                "home-profile-visit-secs-cread",
+                profile_weight,
+                recsys_pb2.ActionName.CLIENT_TWEET_CLICK_PROFILE,
+            )
+        )
+    return losses
+
+
+HOME_FUTURE_TIME_5M_ACTION_INDEX = 4
+
+
+def _home_future_time_losses(mparams) -> list[ContinuousActionLossConfig]:
+    weight = mparams.get("home_future_time_5m_loss_weight", 0.0)
+    if weight <= 0:
+        return []
+    return [
+        ContinuousActionLossConfig(
+            action_index=HOME_FUTURE_TIME_5M_ACTION_INDEX,
+            metric_name="ft-rel-5m",
+            loss_weight=weight,
+            loss_type="huber",
+            activation="linear",
+            relative=True,
+            mask_label_below=0.0,
+            product_surfaces=_HOME_SURFACES,
+            norm_config=NormConfig(norm_scale=300.0),
+        )
+    ]
+
+
+def _seconds_wce_losses(mparams) -> list[ContinuousActionLossConfig]:
+    return [
+        ContinuousActionLossConfig(
+            action_index=recsys_pb2.ContinuousActionName.HOME_PROFILE_VISIT_SECS,
+            metric_name="home-profile-visit-secs-wce",
+            loss_weight=mparams.get("home_profile_visit_secs_mse_loss_weight", 0.0),
+            loss_type="weighted_ce",
+            mask_label_at=2.0,
+            stop_backbone_gradient=mparams.get(
+                "home_profile_visit_secs_stop_backbone_gradient", False
+            ),
+            norm_config=NormConfig(
+                norm_scale=mparams.get("home_profile_visit_secs_norm_scale", 120.0),
+                use_log=False,
+            ),
+        ),
+        ContinuousActionLossConfig(
+            action_index=recsys_pb2.ContinuousActionName.CLICK_DWELL_TIME,
+            metric_name="click-dwell-wce",
+            loss_weight=mparams.get("click_dwell_wce_loss_weight", 0.0),
+            loss_type="weighted_ce",
+            zero_label_unless_action_indices=(
+                recsys_pb2.ActionName.CLIENT_TWEET_OPEN_LINK,
+                recsys_pb2.ActionName.ADS_PIXEL_FIRE,
+            ),
+            stop_backbone_gradient=mparams.get("click_dwell_wce_stop_backbone_gradient", False),
+            norm_config=NormConfig(
+                norm_scale=mparams.get("click_dwell_wce_norm_scale", 120.0),
+                use_log=False,
+            ),
+        ),
+        ContinuousActionLossConfig(
+            action_index=recsys_pb2.ContinuousActionName.ADS_VIDEO_WATCH_TIME_SECS,
+            metric_name="ads-video-watch-time-secs-wce",
+            loss_weight=mparams.get("ads_video_watch_time_wce_loss_weight", 0.0),
+            loss_type="weighted_ce",
+            stop_backbone_gradient=mparams.get(
+                "ads_video_watch_time_wce_stop_backbone_gradient", False
+            ),
+            norm_config=NormConfig(
+                norm_scale=mparams.get("ads_video_watch_time_wce_norm_scale", 120.0),
+                use_log=False,
+            ),
+        ),
+        ContinuousActionLossConfig(
+            action_index=recsys_pb2.ContinuousActionName.ADS_VIDEO_LENGTH_SECS,
+            metric_name="ads-video-completion-ratio-wce",
+            loss_weight=mparams.get("ads_video_completion_wce_loss_weight", 0.0),
+            loss_type="weighted_ce",
+            numerator_action_index=recsys_pb2.ContinuousActionName.ADS_VIDEO_WATCH_TIME_SECS,
+            denominator_action_index=recsys_pb2.ContinuousActionName.ADS_VIDEO_LENGTH_SECS,
+            stop_backbone_gradient=mparams.get(
+                "ads_video_completion_wce_stop_backbone_gradient", False
+            ),
+            norm_config=NormConfig(norm_scale=1.0, use_log=False),
+        ),
+    ]
+
+
 def _home_direct_packed_base() -> dict:
     return {
         "history_seq_len": 1022,
@@ -248,15 +411,129 @@ def _home_direct_packed_base() -> dict:
         "base_batch_size": 32,
         "dp": 1,
         "total_samples": 1e11,
-        "emb_learning_rate": 0.2,
+        "use_async_emb": True,
+        "overlap_step_host_work": True,
+        "unroll_layer_stack": True,
+        "attn_impl": "cutedsl_ranker_varlen_attn",
+        "learning_rate": 7.1e-4,
+        "checkpoint_every_n": 150,
+        "microbatch_iteration": "scan",
         "log_q_correction": True,
         "continuous_metrics_mae_mean": True,
-        "post_age_granularity_mins": 60,
         "compute_post_unexplored_label": True,
         "use_seqpack": True,
         "right_anchored_rope": True,
+        "click_dwell_loss_weight": 1.0,
+        "dwell_tweedie_loss_weight": 0.0,
+        "dwell_mae_loss_weight": 0.0,
+        "dwell_cread_loss_weight": 0.1,
+        "dwell_cread_immersive_loss_weight": 0.1,
         "qk_norm": True,
         "attn_logit_cap": -1,
+        "primer_norm": False,
+        "use_post_sid": True,
+        "sid_codebook_size": 256,
+        "sid_num_levels": 6,
+        "sid_hash_level": True,
+        "enable_stale_post": True,
+        "seqpack_candidate_packing": True,
+        "seqpack_candidate_count": [128],
+        "num_candidate_only_layers": 2,
+        "candidate_only_attn_impl": "cutedsl_ranker_candidate_only_attn",
+        "fp8_gemms": Fp8Gemms.ALL,
+        "metrics_ndcg_shared_sorts": True,
+        "enable_broadcast_metrics": True,
+        "metric_mask_keys": [
+            "non_negative_home",
+            "non_negative_no_history",
+            "negative",
+            "non_negative_ranked_following",
+            "non_negative_home_broadcast",
+        ],
+        "view_loss_weight": 0.5,
+        "home_video_continuation_loss_weight": 0.013,
+        "home_profile_visit_secs_loss_weight": 0.0035,
+        "feature_prep_enabled": True,
+        "feature_prep": FeaturePrepConfig(
+            enable_post_sid=True,
+            enable_user_installed_apps=False,
+            enable_dwell_bucket_table=True,
+            enable_is_author_followed_by_viewer=True,
+            enable_is_author_following_viewer=True,
+            enable_engagement_counts=True,
+            enable_click_dwell_time=True,
+            enable_time_gap=True,
+            time_gap_lr_scale=4.0,
+            enable_home_excursion_history=True,
+            hour_of_day_dither_fraction=0.1,
+        ),
+        "seqpack_distribution": BetaLengthDistribution(
+            min_len=126,
+            max_len=1022,
+            mean_len=414,
+            block_size=128,
+        ),
+        "optim_config": RecsysDenseOptimConfig(
+            optim="muon",
+            muon_consistent_rms=0.2,
+            muon_matrix_weight_decay=0.014,
+            muon_split_fused="qkv:128",
+            adam_embedding_weight_decay=0.014,
+            b1=0.95,
+            b2=0.98,
+            clip_by_global_norm=1.4,
+        ),
+        "emb_optim_config": RecsysEmbeddingOptimConfig(
+            rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                learning_rate=0.28,
+                half_life_steps=2500,
+                lazy_decay=True,
+                weight_decay=5.6e-4,
+                weight_decay_exempt_window=37,
+                stochastic_rounding=True,
+            ),
+        ),
+        "scale_config": ScaleConfig(
+            transformer_matrix_lr_scale=0.25, head_lr_scale=0.25, hidden_proj_lr_scale=0.25
+        ),
+    }
+
+
+def _immersive_page_rl() -> dict:
+    return {
+        "history_seq_len": 1022,
+        "candidate_seq_len": 64,
+        "num_layers": 8,
+        "emb_size": 2560,
+        "emb_table_width": 1024,
+        "query_heads": 20,
+        "kv_heads": 4,
+        "base_batch_size": 32,
+        "bs_per_device": 256,
+        "num_microbatch": 1,
+        "ep": 128,
+        "dp": 1,
+        "total_samples": 1e11,
+        "use_async_emb": True,
+        "overlap_step_host_work": False,
+        "remat_policy": RematType.WHOLE,
+        "unroll_layer_stack": False,
+        "attn_impl": "pallas_ranker_varlen_attn",
+        "learning_rate": 7.1e-4,
+        "checkpoint_every_n": 150,
+        "log_q_correction": True,
+        "continuous_metrics_mae_mean": True,
+        "post_age_granularity_mins": 60,
+        "compute_post_unexplored_label": False,
+        "use_seqpack": True,
+        "right_anchored_rope": True,
+        "click_dwell_loss_weight": 0.0,
+        "dwell_tweedie_loss_weight": 0.1,
+        "dwell_mae_loss_weight": 0.1,
+        "dwell_cread_loss_weight": 0.0,
+        "dwell_cread_immersive_loss_weight": 0.0,
+        "qk_norm": True,
+        "attn_logit_cap": 80.0,
         "primer_norm": False,
         "multimodal_embedding_type": None,
         "use_post_sid": True,
@@ -265,6 +542,7 @@ def _home_direct_packed_base() -> dict:
         "sid_codebook_size": 256,
         "sid_hash_level": True,
         "sid_cross_attn": False,
+        "enable_stale_post": True,
         "feature_prep_enabled": True,
         "feature_prep": FeaturePrepConfig(
             enable_post_sid=True,
@@ -274,13 +552,21 @@ def _home_direct_packed_base() -> dict:
             enable_user_location=True,
             enable_user_gender=True,
             enable_user_age=True,
-            enable_user_installed_apps=True,
+            enable_user_installed_apps=False,
             enable_product_surface=True,
             enable_post_age=True,
             enable_timezone=True,
             enable_dwell_time=True,
+            enable_dwell_bucket_table=False,
+            dwell_bucket_cap=240.0,
+            dwell_bucket_log_min_threshold=2.0,
+            dwell_bucket_num_thresholds=30,
             enable_time_of_day=False,
             enable_hour_of_day=True,
+            enable_is_author_followed_by_viewer=True,
+            enable_is_author_following_viewer=True,
+            enable_engagement_counts=True,
+            enable_click_dwell_time=False,
             hour_of_day_dither_fraction=0.1,
         ),
         "seqpack_distribution": BetaLengthDistribution(
@@ -291,65 +577,72 @@ def _home_direct_packed_base() -> dict:
             beta=1.0,
             block_size=128,
         ),
+        "optim_config": RecsysDenseOptimConfig(
+            optim="muon",
+            muon_consistent_rms=0.2,
+            muon_matrix_weight_decay=0.014,
+            muon_split_fused="qkv:128",
+            muon_ns_shard_group_size=1,
+            adam_embedding_weight_decay=0.014,
+            b1=0.95,
+            b2=0.98,
+            clip_partitions=[PAGE_PARAM_REGEX],
+        ),
+        "emb_optim_config": RecsysEmbeddingOptimConfig(
+            rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                learning_rate=0.198,
+                half_life_steps=2500,
+                lazy_decay=True,
+                weight_decay=2.8e-4,
+            ),
+        ),
+        "page_rl": PageRlConfig(enabled=True),
     }
 
 
-_H100_OVERRIDES = {
-    "bs_per_device": 256,
-    "ep": 256,
-    "attn_impl": "pallas_ranker_varlen_attn",
-    "learning_rate": 1e-3,
-    "checkpoint_every_n": 150,
-}
+def _immersive_page_rl_cread() -> dict:
+    base = _immersive_page_rl()
+    return {
+        **base,
+        "dwell_tweedie_loss_weight": 0.0,
+        "dwell_mae_loss_weight": 0.0,
+        "dwell_cread_loss_weight": 0.1,
+        "dwell_cread_immersive_loss_weight": 0.1,
+        "feature_prep": replace(base["feature_prep"], enable_dwell_bucket_table=True),
+    }
 
-_GB300_OVERRIDES = {
-    "bs_per_device": 512,
-    "ep": 64,
-    "attn_impl": "cutedsl_ranker_varlen_attn",
-    "remat_policy": RematType.SAVE_GB300_RECSYS,
-    "unroll_layer_stack": True,
-    "learning_rate": 5e-4,
-    "checkpoint_every_n": 300,
-}
+
+def _immersive_page_rl_cread_critic_only() -> dict:
+    base = _immersive_page_rl_cread()
+    return {
+        **base,
+        "page_rl": replace(base["page_rl"], critic_only=PageCriticOnlyConfig()),
+        "optim_config": replace(
+            base["optim_config"], clip_partitions=[PAGE_CRITIC_ONLY_PARAM_REGEX, PAGE_PARAM_REGEX]
+        ),
+    }
 
 
 MODEL_CFGS = {
-    "xrecsys_seqpack": _make_cfg(
+    "home_direct_packed": _make_cfg(
         {
-            "history_seq_len": 1022,
-            "candidate_seq_len": 64,
-            "enable_user_country_feature": True,
-            "enable_user_language_feature": True,
-            "enable_user_location_feature": True,
-            "enable_user_gender_feature": True,
-            "enable_user_age_feature": True,
-            "enable_user_installed_apps": True,
-            "num_layers": 8,
-            "emb_size": 2560,
-            "emb_table_width": 1024,
-            "query_heads": 20,
-            "kv_heads": 4,
-            "base_batch_size": 32,
-            "bs_per_device": 256,
-            "ep": 512,
-            "dp": 1,
-            "total_samples": 1e11,
-            "learning_rate": 2e-3,
-            "attn_impl": "pallas_ranker_varlen_attn",
-            "log_q_correction": True,
-            "use_product_surface": True,
-            "post_age_granularity_mins": 60,
-            "use_seqpack": True,
-            "right_anchored_rope": True,
-            "compute_post_unexplored_label": True,
-            "multimodal_embedding_type": "v5",
+            **_home_direct_packed_base(),
+            "history_seq_len": 2046,
             "seqpack_distribution": BetaLengthDistribution(
-                min_len=126,
-                max_len=1022,
+                min_len=254,
+                max_len=2046,
                 mean_len=510,
-                alpha=1.0,
-                beta=1.0,
                 block_size=128,
+                full_len_prob=0.14,
+            ),
+            "seqpack_keep_all_not_interested_history": True,
+            "metrics_per_user_ndcg": True,
+            "ep": 64,
+            "bs_per_device": 1024,
+            "num_microbatch": 16,
+            "remat_policy": RematType.SAVE_H100_RECSYS,
+            "optim_config": replace(
+                _home_direct_packed_base()["optim_config"], muon_ns_shard_group_size=8
             ),
         },
         user_vocab_size=100_000_000,
@@ -357,15 +650,17 @@ MODEL_CFGS = {
         author_vocab_size=30_000_000,
         ip_vocab_size=10_000_000,
     ),
-    "home_direct_packed": _make_cfg(
-        {**_home_direct_packed_base(), **_H100_OVERRIDES},
-        user_vocab_size=100_000_000,
-        item_vocab_size=100_000_000,
-        author_vocab_size=30_000_000,
-        ip_vocab_size=10_000_000,
-    ),
     "home_direct_packed_gb300": _make_cfg(
-        {**_home_direct_packed_base(), **_GB300_OVERRIDES},
+        {
+            **_home_direct_packed_base(),
+            "ep": 32,
+            "bs_per_device": 2048,
+            "num_microbatch": 16,
+            "remat_policy": RematType.SAVE_H100_RECSYS,
+            "optim_config": replace(
+                _home_direct_packed_base()["optim_config"], muon_ns_shard_group_size=4
+            ),
+        },
         user_vocab_size=100_000_000,
         item_vocab_size=100_000_000,
         author_vocab_size=30_000_000,
@@ -374,11 +669,17 @@ MODEL_CFGS = {
     "home_direct_packed_nano": _make_cfg(
         {
             **_home_direct_packed_base(),
-            "learning_rate": 2e-3,
             "bs_per_device": 64,
             "ep": 1,
             "dp": 1,
             "attn_impl": "pallas_ranker_varlen_attn",
+            "use_async_emb": False,
+            "fp8_gemms": Fp8Gemms.OFF,
+            "num_candidate_only_layers": 0,
+            "candidate_only_attn_impl": None,
+            "seqpack_candidate_packing": False,
+            "sid_num_levels": 6,
+            "sid_embedding_mode": "learned",
             "emb_size": 512,
             "num_layers": 4,
             "query_heads": 4,
@@ -393,7 +694,77 @@ MODEL_CFGS = {
         author_vocab_size=30_000,
         ip_vocab_size=10_000,
     ),
+    "immersive_page_rl": _make_cfg(
+        _immersive_page_rl(),
+        user_vocab_size=100_000_000,
+        item_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+        ip_vocab_size=10_000_000,
+    ),
+    "immersive_page_rl_cread": _make_cfg(
+        _immersive_page_rl_cread(),
+        user_vocab_size=100_000_000,
+        item_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+        ip_vocab_size=10_000_000,
+    ),
+    "immersive_page_rl_cread_critic_only": _make_cfg(
+        _immersive_page_rl_cread_critic_only(),
+        user_vocab_size=100_000_000,
+        item_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+        ip_vocab_size=10_000_000,
+    ),
+    "xrecsys_search": _make_cfg(
+        {
+            "history_seq_len": 1022,
+            "candidate_seq_len": 64,
+            "enable_user_country_feature": True,
+            "enable_user_language_feature": True,
+            "enable_user_location_feature": False,
+            "enable_user_gender_feature": False,
+            "enable_user_age_feature": False,
+            "num_layers": 8,
+            "emb_size": 2560,
+            "emb_table_width": 1024,
+            "query_heads": 20,
+            "kv_heads": 4,
+            "base_batch_size": 32,
+            "bs_per_device": 128,
+            "tp": 1,
+            "ep": 512,
+            "fsdp": 1,
+            "dp": 2,
+            "total_samples": 1e11,
+            "group_id": "user_action_sequence_xrecsys",
+            "learning_rate": 2e-3,
+            "attn_impl": "pallas_ranker_attn",
+            "log_q_correction": True,
+            "use_product_surface": True,
+            "post_age_granularity_mins": 60,
+            "output_vocab_size": 128,
+            "metric_group": "search",
+            "use_dense_action_table": True,
+            "condition_search_relevance_on_prompt": True,
+        },
+        user_vocab_size=100_000_000,
+        item_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+        ip_vocab_size=10_000_000,
+    ),
 }
+
+MODEL_CFGS["home_direct_packed_ft5m"] = {
+    **MODEL_CFGS["home_direct_packed"],
+    "home_future_time_5m_loss_weight": 0.1,
+    "ft_position_debias_slots": (HOME_FUTURE_TIME_5M_ACTION_INDEX,),
+    "optim_config": replace(
+        MODEL_CFGS["home_direct_packed"]["optim_config"],
+        muon_adam_patterns=MODEL_CFGS["home_direct_packed"]["optim_config"].muon_adam_patterns
+        + ",ft_position_bias",
+    ),
+}
+
 
 for _build_model_cfgs in config_registry.RANKING_MODEL_CFG_BUILDERS:
     MODEL_CFGS.update(_build_model_cfgs(_make_cfg))
@@ -446,9 +817,7 @@ class _ConfigRegistry(dict[str, RecsysTrainer]):
 CONFIGS: dict[str, RecsysTrainer] = _ConfigRegistry()
 
 
-for config in configs:
-    config_name, mparams = config["config_name__mparams"]
-    dataset_type = config["dataset_type"]
+def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTrainer:
     config_name_gen = f"{config_name}_{dataset_type}"
 
     hash_table = HashTable(
@@ -507,7 +876,7 @@ for config in configs:
         user_features_mlp=mparams.get("user_features_mlp", False),
     )
 
-    scale_config = _default_recsys_scaling()
+    scale_config = mparams.get("scale_config", _default_recsys_scaling())
     feature_prep = _make_feature_prep_config(mparams, scale_config)
     use_user_embedding = mparams.get("use_user_embedding", True)
     use_post_embedding = mparams.get("use_post_embedding", True)
@@ -523,12 +892,13 @@ for config in configs:
 
     _validate_params(mparams, num_user_prefix_tokens)
 
-    CONFIGS[config_name_gen] = RecsysTrainer(
+    return RecsysTrainer(
         name=config_name_gen,
         precision_level=2,
         reuse_run_id=False,
         evals=evals,
         model_config=RecsysAggregatedModelConfig(
+            use_dense_action_table=mparams.get("use_dense_action_table", False),
             multimodal_embedding_type=mparams.get("multimodal_embedding_type"),
             search_query_embedding_dim=mparams.get("search_query_embedding_dim", 0),
             use_ip_address=use_ip_address,
@@ -542,6 +912,8 @@ for config in configs:
             sid_codebook_size=mparams.get("sid_codebook_size", 1024),
             sid_hash_level=mparams.get("sid_hash_level", False),
             sid_cross_attn=mparams.get("sid_cross_attn", False),
+            sid_embedding_mode=mparams.get("sid_embedding_mode", "learned"),
+            sid_decoder_path=mparams.get("sid_decoder_path", ""),
             use_seqpack=mparams["use_seqpack"],
             right_anchored_rope=mparams.get("right_anchored_rope", False),
             user_features=user_features,
@@ -554,19 +926,70 @@ for config in configs:
             mask_candidate_positive_when_negative_action_present=mparams.get(
                 "mask_candidate_positive_when_negative_action_present", False
             ),
+            zero_continuous_label_when_negative_action_present=mparams.get(
+                "zero_continuous_label_when_negative_action_present", False
+            ),
+            ads_head_masking=mparams.get("ads_head_masking", False),
+            ads_pixel_head_masking=mparams.get("ads_pixel_head_masking", False),
+            ads_late_window_heads=mparams.get("ads_late_window_heads", False),
+            serve_late_window_composed=mparams.get("serve_late_window_composed", False),
+            enable_dpa_input_embedding=mparams.get("enable_dpa_input_embedding", False),
+            enable_dpa_sid_feat=mparams.get("enable_dpa_sid_feat", False),
+            attend_padded_history=mparams.get("attend_padded_history", False),
+            pad_candidates_to_128=mparams.get("pad_candidates_to_128", True),
+            concat_history_bridge_prob=mparams.get("concat_history_bridge_prob", False),
+            concat_history_web_conv_time_on_site=mparams.get(
+                "concat_history_web_conv_time_on_site", False
+            ),
+            history_bridge_prob_buckets=mparams.get("history_bridge_prob_buckets", 0),
+            history_web_conv_time_on_site_buckets=mparams.get(
+                "history_web_conv_time_on_site_buckets", 0
+            ),
+            history_web_conv_source_emb=mparams.get("history_web_conv_source_emb", False),
+            add_history_web_conv_value=mparams.get("add_history_web_conv_value", False),
+            wallclock_recency=mparams.get("wallclock_recency", False),
+            ads_counts_emb_dim=mparams.get("ads_counts_emb_dim", 0),
+            ads_ctr_emb_dim=mparams.get("ads_ctr_emb_dim", 0),
+            ad_side_ids_emb_dim=mparams.get("ad_side_ids_emb_dim", 0),
+            ad_side_fields=mparams.get("ad_side_fields", ",".join(AD_SIDE_DEFAULT_FIELDS)),
+            mact_in_app_loss_weight=mparams.get("mact_in_app_loss_weight", 1.0),
+            view_loss_weight=mparams.get("view_loss_weight", 1.0),
+            purchase_value_loss_weight=mparams.get("purchase_value_loss_weight", 0.0),
+            purchase_value_huber_delta=mparams.get("purchase_value_huber_delta", 1.0),
+            value_loss_normalization=mparams.get("value_loss_normalization", "valid_rows"),
+            aux_value_head_weights=mparams.get("aux_value_head_weights", ""),
+            aux_value_head_type=mparams.get("aux_value_head_type", "binned"),
+            aux_value_include_view_through=mparams.get("aux_value_include_view_through", False),
+            condition_search_relevance_on_prompt=mparams.get(
+                "condition_search_relevance_on_prompt", False
+            ),
+            search_distill=mparams.get("search_distill", False),
+            candidate_set_attention=mparams.get("candidate_set_attention", False),
             metric_group=mparams.get("metric_group", "default"),
+            enable_platform_metrics=mparams.get("enable_platform_metrics", False),
+            enable_broadcast_metrics=mparams.get("enable_broadcast_metrics", False),
+            metric_mask_keys=mparams.get("metric_mask_keys"),
+            metric_own_slice=mparams.get("metric_own_slice", False),
+            metrics_ndcg_shared_sorts=mparams.get("metrics_ndcg_shared_sorts", False),
+            metrics_per_user_ndcg=mparams.get("metrics_per_user_ndcg", False),
+            ft_position_debias_slots=tuple(mparams.get("ft_position_debias_slots", ())),
+            conversion_delay_slice_thresholds_s=tuple(
+                mparams.get("conversion_delay_slice_thresholds_s", ())
+            ),
             continuous_metrics_mae_mean=mparams.get("continuous_metrics_mae_mean", False),
+            continuous_readout_hidden_dim=mparams.get("continuous_readout_hidden_dim", 0),
             emb_table_width=mparams["emb_table_width"],
             history_seq_len=mparams["history_seq_len"],
             candidate_seq_len=mparams["candidate_seq_len"],
             pad_token=PAD_TOKEN,
             act_l2_weight=5e-7,
+            page_rl=mparams.get("page_rl", PageRlConfig()),
             num_continuous_actions=mparams["num_continuous_actions"],
             continuous_action_losses=[
                 ContinuousActionLossConfig(
                     action_index=recsys_pb2.ContinuousActionName.DWELL_TIME,
                     metric_name="dwell-time-tweedie",
-                    loss_weight=0.1,
+                    loss_weight=mparams.get("dwell_tweedie_loss_weight", 0.1),
                     loss_type="tweedie",
                     tweedie_power=1.5,
                     output_cap=300.0,
@@ -576,18 +999,66 @@ for config in configs:
                 ContinuousActionLossConfig(
                     action_index=recsys_pb2.ContinuousActionName.DWELL_TIME,
                     metric_name="dwell-time-mae",
-                    loss_weight=0.1,
+                    loss_weight=mparams.get("dwell_mae_loss_weight", 0.1),
                     loss_type="mae",
                     exclude_product_surfaces=(
                         recsys_pb2.ProductSurface.PRODUCT_SURFACE_GALLERY_PAGE,
                     ),
                     norm_config=NormConfig(norm_scale=30.0, use_log=False),
                 ),
+                ContinuousActionLossConfig(
+                    action_index=recsys_pb2.ContinuousActionName.CLICK_DWELL_TIME,
+                    metric_name="click-dwell-binary",
+                    loss_weight=mparams.get("click_dwell_loss_weight", 0.0),
+                    loss_type="binary",
+                    binary_threshold=10.0,
+                    norm_config=NormConfig(norm_scale=60.0),
+                ),
+                ContinuousActionLossConfig(
+                    action_index=recsys_pb2.ContinuousActionName.DWELL_TIME,
+                    metric_name="dwell-time-cread",
+                    loss_weight=mparams.get("dwell_cread_loss_weight", 0.0),
+                    loss_type="cread",
+                    cread_log_min_threshold=2.0,
+                    cread_log_num_thresholds=30,
+                    cread_restoration_weight=0.5,
+                    cread_restoration_loss="huber",
+                    cread_huber_delta_sec=5.0,
+                    exclude_product_surfaces=(
+                        recsys_pb2.ProductSurface.PRODUCT_SURFACE_GALLERY_PAGE,
+                    ),
+                    norm_config=NormConfig(norm_scale=120.0, use_log=False),
+                ),
+                ContinuousActionLossConfig(
+                    action_index=recsys_pb2.ContinuousActionName.DWELL_TIME,
+                    metric_name="dwell-time-cread-immersive",
+                    loss_weight=mparams.get("dwell_cread_immersive_loss_weight", 0.0),
+                    loss_type="cread",
+                    cread_log_min_threshold=2.0,
+                    cread_log_num_thresholds=30,
+                    cread_restoration_weight=0.5,
+                    cread_restoration_loss="huber",
+                    cread_huber_delta_sec=5.0,
+                    product_surfaces=(recsys_pb2.ProductSurface.PRODUCT_SURFACE_GALLERY_PAGE,),
+                    norm_config=NormConfig(norm_scale=240.0, use_log=False),
+                ),
+                *_home_excursion_losses(mparams),
+                *_home_future_time_losses(mparams),
+                *_seconds_wce_losses(mparams),
             ],
             context_features=ContextFeaturesConfig(
                 enabled=mparams.get("enable_context_features", True),
+                enable_day_of_week=mparams.get("enable_day_of_week", True),
                 enable_engagement_counts=mparams.get("enable_engagement_counts", False),
                 enable_author_nsfw=mparams.get("enable_author_nsfw", False),
+                enable_search_lexical_match=mparams.get("enable_search_lexical_match", False),
+                enable_web_conv_tracking_integration=mparams.get(
+                    "enable_web_conv_tracking_integration", False
+                ),
+                enable_dwell_bucket_table=mparams.get("enable_dwell_bucket_table", False),
+                enable_post_nsfw_labels=mparams.get("enable_post_nsfw_labels", False),
+                enable_reply_and_media_flags=mparams.get("enable_reply_and_media_flags", False),
+                enable_search_author_match=mparams.get("enable_search_author_match", False),
                 categorical_features=[
                     CategoricalFeatureConfig(
                         feature_name="product_surface",
@@ -632,6 +1103,12 @@ for config in configs:
                         embedding_dim=16,
                     ),
                     CategoricalFeatureConfig(
+                        index=CategoricalFeature.webConvTrackingIntegrationSeq,
+                        feature_name="web_conv_tracking_integration",
+                        cardinality=WEB_CONV_TRACKING_INTEGRATION_CARDINALITY,
+                        embedding_dim=8,
+                    ),
+                    CategoricalFeatureConfig(
                         index=CategoricalFeature.favCountBucketSeq,
                         feature_name="fav_count_bucket",
                         cardinality=32,
@@ -661,6 +1138,19 @@ for config in configs:
                         cardinality=32,
                         embedding_dim=16,
                     ),
+                    CategoricalFeatureConfig(
+                        index=CategoricalFeature.exactPhraseSeq,
+                        feature_name="exact_phrase",
+                        cardinality=3,
+                        embedding_dim=16,
+                    ),
+                    CategoricalFeatureConfig(
+                        index=CategoricalFeature.matchedWordFractionBucketSeq,
+                        feature_name="matched_word_fraction_bucket",
+                        cardinality=MATCHED_WORD_FRACTION_NUM_BUCKETS,
+                        embedding_dim=16,
+                    ),
+                    *search_candidate_feature_configs(embedding_dim=16),
                 ],
             ),
             model_config=TransformerConfig(
@@ -673,6 +1163,7 @@ for config in configs:
                     qk_norm=mparams.get("qk_norm", False),
                     max_num_segments_per_batch=1,
                     attn_impl=mparams["attn_impl"],
+                    candidate_only_attn_impl=mparams.get("candidate_only_attn_impl"),
                     fa_version="3",
                     qkv_merge=True,
                     rotary=True,
@@ -692,36 +1183,60 @@ for config in configs:
                 primer_norm=mparams.get("primer_norm", True),
                 use_remat=True,
                 remat_policy=mparams.get("remat_policy", RematType.WHOLE),
+                fp8_gemms=mparams.get("fp8_gemms", Fp8Gemms.OFF),
                 use_layer_stack=True,
                 unroll_layer_stack=mparams.get("unroll_layer_stack", False),
+                num_candidate_only_layers=mparams.get("num_candidate_only_layers", 0),
+                candidate_only_layers_update_user_token=mparams.get(
+                    "candidate_only_layers_update_user_token", False
+                ),
                 output_vocab_size=mparams["output_vocab_size"],
             ),
             hash_table=hash_table,
         ),
         bs_per_device=mparams["bs_per_device"],
+        num_microbatch=mparams.get("num_microbatch", 1),
+        microbatch_iteration=mparams.get(
+            "microbatch_iteration", RecsysTrainer.microbatch_iteration
+        ),
+        use_async_emb=mparams.get("use_async_emb", False),
+        use_row_emb=mparams.get("use_row_emb", False),
+        row_emb_recv_factor=mparams.get("row_emb_recv_factor", 2.0),
+        overlap_step_host_work=mparams.get("overlap_step_host_work", False),
+        seqpack_candidate_packing=mparams.get("seqpack_candidate_packing", False),
+        seqpack_candidate_count=mparams.get("seqpack_candidate_count", []),
         seqpack_distribution=seqpack_distribution,
+        seqpack_keep_all_not_interested_history=mparams.get(
+            "seqpack_keep_all_not_interested_history", False
+        ),
         dataset=dataset,
         parallel_config=ParallelConfig(
             ep=mparams["ep"],
             dp=mparams["dp"],
         ),
-        optim_config=OptimConfig(
-            optim="adam",
-            weight_decay=1e-3,
-            b1=0.95,
-            b2=0.98,
+        optim_config=mparams.get(
+            "optim_config",
+            RecsysDenseOptimConfig(
+                optim="adam",
+                weight_decay=1e-3,
+                b1=0.95,
+                b2=0.98,
+            ),
         ),
         lr_schedule_in_samples_config=ConstantSampleSchedule(
             learning_rate=mparams["learning_rate"],
         ),
-        emb_optim_config=RecsysEmbeddingOptimConfig(
-            rowwise_adagrad=RecsysRowwiseAdagradConfig(
-                learning_rate=mparams.get("emb_learning_rate", 0.1),
+        emb_optim_config=mparams.get(
+            "emb_optim_config",
+            RecsysEmbeddingOptimConfig(
+                rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                    learning_rate=mparams.get("emb_learning_rate", 0.1),
+                ),
             ),
         ),
         max_steps=int(mparams["total_samples"] / mparams["base_batch_size"]) - 100,
         max_samples=None,
-        checkpoint_config=CheckpointConfig(
+        checkpoint_config=RecsysCheckpointConfig(
             from_checkpoint=True,
             checkpoint_every_n=mparams.get("checkpoint_every_n", 100),
             shm_max_entries=3,
@@ -736,6 +1251,13 @@ for config in configs:
             checkpoint_disk_every_s=600,
         ),
     )
+
+
+for config in configs:
+    config_name, mparams = config["config_name__mparams"]
+    assert isinstance(mparams, dict)
+    dataset_type = config["dataset_type"]
+    CONFIGS[f"{config_name}_{dataset_type}"] = make_trainer(config_name, mparams, dataset_type)
 
 for _apply_config_overrides in config_registry.RANKING_CONFIG_HOOKS:
     _apply_config_overrides(CONFIGS)

@@ -11,9 +11,11 @@ from strato_http.queries.data_types import (
     CardMetadataV2 as StratoCardMetadataV2,
     PollCardMetadata as StratoPollCardMetadata,
     GrokShareCardMetadata as StratoGrokShareCardMetadata,
+    GrokShareMetadata as StratoGrokShareMetadata,
     ArticleMetadata as StratoArticleMetadata,
     ListMetadata as StratoListMetadata,
     ChatGroupMetadata as StratoChatGroupMetadata,
+    SpaceMetadata as StratoSpaceMetadata,
 )
 from grox.core.data_loaders.data_types import (
     Post,
@@ -25,14 +27,17 @@ from grox.core.data_loaders.data_types import (
     UnifiedCard,
     Video,
     Image,
+    OwnershipInfo,
     VideoInfo,
     VideoVariant,
     BroadcastMetadata,
     PollCard,
     GrokShareCard,
+    GrokShare,
     ArticleMetadata,
     ListMetadata,
     ChatGroupMetadata,
+    SpaceMetadata,
     AffiliatedBusiness,
 )
 
@@ -117,6 +122,12 @@ class PostMapper:
                 cls._from_strato_cardmetadataV2_to_cardV2(cardV2)
                 for cardV2 in post_metadata.cardMetadatasV2
             ]
+        grok_share_metadatas = None
+        if post_metadata.grokShareMetadatas:
+            grok_share_metadatas = [
+                cls._from_strato_grok_share_metadata(m)
+                for m in post_metadata.grokShareMetadatas
+            ]
         article_metadata = None
         if post_metadata.articleMetadata:
             article_metadata = cls._from_strato_article_metadata_to_article_metadata(
@@ -133,6 +144,11 @@ class PostMapper:
                 cls._from_strato_chat_group_metadata_to_chat_group_metadata(
                     post_metadata.chatGroupMetadata
                 )
+            )
+        space_metadata = None
+        if post_metadata.spaceMetadata:
+            space_metadata = cls._from_strato_space_metadata_to_space_metadata(
+                post_metadata.spaceMetadata
             )
         return Post(
             id=str(post_metadata.postId),
@@ -151,9 +167,23 @@ class PostMapper:
             ancestors=[],
             screenshot=None,
             cardsV2=cardsV2,
+            grok_share_metadatas=grok_share_metadatas,
             article_metadata=article_metadata,
             list_metadata=list_metadata,
             chat_group_metadata=chat_group_metadata,
+            space_metadata=space_metadata,
+            mentioned_users=[
+                cls._from_strato_user_metadata_to_user(m)
+                for m in post_metadata.mentionedUsersMetadata
+            ]
+            if post_metadata.mentionedUsersMetadata
+            else None,
+            media_tag_mentioned_users=[
+                cls._from_strato_user_metadata_to_user(m)
+                for m in post_metadata.mediaTagMentionedUsersMetadata
+            ]
+            if post_metadata.mediaTagMentionedUsersMetadata
+            else None,
         )
 
     @classmethod
@@ -196,11 +226,20 @@ class PostMapper:
                         for variant in media_entity.animatedGifInfo.variants
                     ],
                 )
+            ownership_info = (
+                OwnershipInfo(
+                    userId=media_entity.ownershipInfo.userId,
+                    tweetId=media_entity.ownershipInfo.tweetId,
+                )
+                if media_entity.ownershipInfo
+                else None
+            )
             return Video(
                 id=str(media_entity.mediaId),
                 url=media_entity.url,
                 videoInfo=video_info,
                 animatedGifInfo=animated_gif_info,
+                ownershipInfo=ownership_info,
                 convo_video=None,
             )
         else:
@@ -210,9 +249,18 @@ class PostMapper:
     def _from_strato_media_entity_to_image(
         cls, media_entity: StratoMediaEntity
     ) -> Image:
+        ownership_info = (
+            OwnershipInfo(
+                userId=media_entity.ownershipInfo.userId,
+                tweetId=media_entity.ownershipInfo.tweetId,
+            )
+            if media_entity.ownershipInfo
+            else None
+        )
         return Image(
             id=str(media_entity.mediaId),
             url=media_entity.url,
+            ownershipInfo=ownership_info,
             convo_image=None,
         )
 
@@ -287,6 +335,12 @@ class PostMapper:
         )
 
     @classmethod
+    def _from_strato_space_metadata_to_space_metadata(
+        cls, metadata: StratoSpaceMetadata
+    ) -> SpaceMetadata:
+        return SpaceMetadata(title=metadata.title)
+
+    @classmethod
     def _from_strato_poll_card_metadata_to_poll_card(
         cls, poll_card_metadata: StratoPollCardMetadata
     ) -> PollCard:
@@ -302,6 +356,13 @@ class PostMapper:
         cls, metadata: StratoGrokShareCardMetadata
     ) -> GrokShareCard:
         return GrokShareCard(sender=metadata.sender, message=metadata.message)
+
+    @classmethod
+    def _from_strato_grok_share_metadata(
+        cls, metadata: StratoGrokShareMetadata
+    ) -> GrokShare:
+        sender = metadata.sender.name if metadata.sender is not None else None
+        return GrokShare(sender=sender, message=metadata.message)
 
     @classmethod
     def _from_strato_user_metadata_to_user(
@@ -328,9 +389,18 @@ class PostMapper:
             affiliated_business=AffiliatedBusiness(
                 name=user_metadata.affiliatedBusinessMetadata.name,
                 url=user_metadata.affiliatedBusinessMetadata.url,
+                badge_image_url=user_metadata.affiliatedBusinessMetadata.badgeImageUrl,
             )
             if user_metadata.affiliatedBusinessMetadata
             else None,
+            profile_image=Image(url=user_metadata.profileImageUrl)
+            if user_metadata.profileImageUrl
+            else None,
+            profile_banner=Image(url=user_metadata.profileBannerImageUrl)
+            if user_metadata.profileBannerImageUrl
+            else None,
+            blocked_count=user_metadata.blockedCount,
+            is_suspended=user_metadata.isSuspended,
         )
 
     @classmethod

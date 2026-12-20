@@ -12,8 +12,10 @@ mod post_marshaller;
 mod prompt_marshaller;
 mod push_to_home_marshaller;
 pub(crate) mod reverse_chron_following;
+mod video_carousel_marshaller;
 mod wtf_marshaller;
 use crate::models::query::RequestType;
+use crate::util::heads_card::HEADS_CARD_ROUTE;
 use std::collections::BTreeMap;
 use xai_home_mixer_proto::FeedItem;
 use xai_home_mixer_proto::feed_item::Item as FeedItemKind;
@@ -37,6 +39,8 @@ pub(crate) fn make_urt_timeline(
     entry_id_nonce: Option<u64>,
     request_type: RequestType,
     request_id: u64,
+    video_carousel_header_icon: bool,
+    video_carousel_see_less_often: bool,
 ) -> TimelineResponse {
     let page = urt_page(request_type);
     let initial_sort_index = cursors::initial_sort_index(cursor);
@@ -51,8 +55,10 @@ pub(crate) fn make_urt_timeline(
         cursor,
         language_code,
         country_code,
+        true,
     ));
 
+    let mut post_entry_id: Option<String> = None;
     let mut entries: Vec<TimelineEntry> = items
         .iter()
         .filter_map(|feed_item| match &feed_item.item {
@@ -82,17 +88,23 @@ pub(crate) fn make_urt_timeline(
                 if let Some(nonce) = entry_id_nonce {
                     entry.entry_id = format!("{}-{}", entry.entry_id, nonce);
                 }
+                post_entry_id = Some(entry.entry_id.clone());
                 Some(entry)
             }
             Some(FeedItemKind::PushToHome(post)) => Some(
                 push_to_home_marshaller::marshal_push_to_home(post, feed_item.position as i64),
             ),
-            Some(FeedItemKind::Ad(ad)) => {
-                Some(ad_marshaller::marshal_ad(ad, feed_item.position as i64))
-            }
-            Some(FeedItemKind::WhoToFollow(wtf)) => {
-                wtf_marshaller::marshal_wtf(wtf, feed_item.position as i64, client_app_id)
-            }
+            Some(FeedItemKind::Ad(ad)) => Some(ad_marshaller::marshal_ad(
+                ad,
+                feed_item.position as i64,
+                request_type,
+            )),
+            Some(FeedItemKind::WhoToFollow(wtf)) => wtf_marshaller::marshal_wtf(
+                wtf,
+                feed_item.position as i64,
+                client_app_id,
+                initial_sort_index,
+            ),
             Some(FeedItemKind::Prompt(module)) => {
                 match prompt_marshaller::marshal_prompt(module, feed_item.position as i64) {
                     Some(prompt_marshaller::PromptUrtResult::Entry(entry)) => Some(entry),
@@ -107,12 +119,33 @@ pub(crate) fn make_urt_timeline(
                 f,
                 feed_item.position as i64,
                 initial_sort_index,
+                post_entry_id
+                    .as_deref()
+                    .filter(|_| f.route == HEADS_CARD_ROUTE),
             )),
             Some(FeedItemKind::FeedSurvey(_)) => Some(feed_survey_marshaller::marshal_feed_survey(
                 feed_item.position as i64,
                 language_code,
                 request_id,
             )),
+            Some(FeedItemKind::VideoCarousel(carousel)) => {
+                let fb = video_carousel_see_less_often
+                    .then(|| feedback::build_video_carousel_feedback(language_code, country_code))
+                    .flatten();
+                let entry = video_carousel_marshaller::marshal_video_carousel(
+                    carousel,
+                    feed_item.position as i64,
+                    initial_sort_index,
+                    language_code,
+                    country_code,
+                    video_carousel_header_icon,
+                    fb.as_ref().map(|f| f.feedback_info.clone()),
+                )?;
+                if let Some(f) = fb {
+                    all_feedback_actions.extend(f.actions);
+                }
+                Some(entry)
+            }
             _ => None,
         })
         .collect();
@@ -224,6 +257,8 @@ mod tests {
             entry_id_nonce,
             RequestType::Following,
             0,
+            false,
+            false,
         );
         resp.timeline
             .instructions
@@ -258,7 +293,7 @@ mod tests {
     fn without_nonce_entry_ids_are_unchanged() {
         let ids = rendered_entry_ids(&[post_item(100), ad_item(200)], None);
         assert!(ids.contains(&"tweet-100".to_string()), "{ids:?}");
-        assert!(ids.contains(&"promoted-tweet-200".to_string()), "{ids:?}");
+        assert!(ids.contains(&"promoted-tweet-200-0".to_string()), "{ids:?}");
     }
 
     #[test]
@@ -266,7 +301,7 @@ mod tests {
         let ids = rendered_entry_ids(&[post_item(100), ad_item(200)], Some(42));
         assert!(ids.contains(&"tweet-100-42".to_string()), "{ids:?}");
         assert!(!ids.contains(&"tweet-100".to_string()), "{ids:?}");
-        assert!(ids.contains(&"promoted-tweet-200".to_string()), "{ids:?}");
+        assert!(ids.contains(&"promoted-tweet-200-0".to_string()), "{ids:?}");
         assert!(
             ids.iter().any(|id| id.starts_with("cursor-top-")),
             "{ids:?}"

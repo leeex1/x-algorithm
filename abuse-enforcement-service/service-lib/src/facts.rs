@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use xai_abuse_proto::enforcement::ScoreResult;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, strum::EnumIter)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, strum::EnumIter,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EntityType {
     #[default]
@@ -91,6 +93,26 @@ pub struct UserFacts {
     pub allowlist: AllowlistFacts,
     pub user: GizmoduckFacts,
     pub cred: CredFacts,
+    #[serde(default)]
+    pub invited_evidence: UserInvitedEvidence,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInvitedEvidence {
+    #[serde(default)]
+    pub verdict: InvitedReply,
+    #[serde(default)]
+    pub checked: u32,
+    #[serde(default)]
+    pub verified_parents: u32,
+    #[serde(default)]
+    pub unknown: u32,
+    #[serde(default)]
+    pub matched_post_id: Option<i64>,
+    #[serde(default)]
+    pub matched_parent_id: Option<i64>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -103,6 +125,69 @@ pub struct PostFacts {
     pub labels: Vec<String>,
     #[serde(default)]
     pub author: UserFacts,
+    #[serde(default)]
+    pub invited: InvitedReply,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitedReply {
+    #[default]
+    NotAReply,
+    Mentioned,
+    RepliedTo,
+    Quoted,
+    ThreadOwner,
+    NotInvited,
+    Unknown,
+}
+
+impl InvitedReply {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAReply => "not_a_reply",
+            Self::Mentioned => "mentioned",
+            Self::RepliedTo => "replied_to",
+            Self::Quoted => "quoted",
+            Self::ThreadOwner => "thread_owner",
+            Self::NotInvited => "not_invited",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_invited(self) -> bool {
+        matches!(
+            self,
+            Self::Mentioned | Self::RepliedTo | Self::Quoted | Self::ThreadOwner
+        )
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "mentioned" => Self::Mentioned,
+            "replied_to" => Self::RepliedTo,
+            "quoted" => Self::Quoted,
+            "thread_owner" => Self::ThreadOwner,
+            "not_invited" => Self::NotInvited,
+            "unknown" => Self::Unknown,
+            _ => Self::NotAReply,
+        }
+    }
+}
+
+impl From<xai_abuse_invited_core::InvitedVerdict> for InvitedReply {
+    fn from(verdict: xai_abuse_invited_core::InvitedVerdict) -> Self {
+        use xai_abuse_invited_core::{InvitedReason, InvitedVerdict};
+        match verdict {
+            InvitedVerdict::NotAReply => Self::NotAReply,
+            InvitedVerdict::Invited(InvitedReason::TypedMention) => Self::Mentioned,
+            InvitedVerdict::Invited(InvitedReason::RepliedTo) => Self::RepliedTo,
+            InvitedVerdict::Invited(InvitedReason::Quoted) => Self::Quoted,
+            InvitedVerdict::Invited(InvitedReason::ThreadOwner) => Self::ThreadOwner,
+            InvitedVerdict::NotInvited => Self::NotInvited,
+            InvitedVerdict::Unknown(_) => Self::Unknown,
+        }
+    }
 }
 
 impl Facts {
@@ -162,7 +247,12 @@ impl ScoreFacts {
         let labels = score
             .summary
             .as_ref()
-            .map(|s| s.labels.clone())
+            .map(|s| {
+                s.labels
+                    .iter()
+                    .map(|l| crate::action_control::strip_dry_run_prefix(l).to_owned())
+                    .collect()
+            })
             .unwrap_or_default();
         Self {
             model_version: take_string("model_version"),
@@ -191,7 +281,7 @@ pub struct AllowlistFacts {
     pub ttl_secs: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct GizmoduckFacts {
     pub present: bool,
     pub suspended: bool,
@@ -201,11 +291,62 @@ pub struct GizmoduckFacts {
     pub is_blue_verified: bool,
     pub verified_type: Option<String>,
     pub is_affiliate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_verified_organization: bool,
+    pub user_type: Option<String>,
+    #[serde(default)]
+    pub test_user_status: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing)]
+    pub login_email: Option<String>,
+    #[serde(default)]
+    pub email_confirmed: Option<EmailConfirmedState>,
+    #[serde(default, skip_serializing)]
+    pub creation_ip: Option<String>,
+    #[serde(default)]
+    pub test_signal: Option<crate::safety_checks::TestAccountSignal>,
+    #[serde(default)]
+    pub permanently_suspended: bool,
+}
+
+impl std::fmt::Debug for GizmoduckFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set = |v: bool| if v { "<set>" } else { "<none>" };
+        f.debug_struct("GizmoduckFacts")
+            .field("present", &self.present)
+            .field("suspended", &self.suspended)
+            .field("deactivated", &self.deactivated)
+            .field("labels", &self.labels)
+            .field("is_blue_verified", &self.is_blue_verified)
+            .field("verified_type", &self.verified_type)
+            .field("is_affiliate", &self.is_affiliate)
+            .field("is_verified_organization", &self.is_verified_organization)
+            .field("user_type", &self.user_type)
+            .field("test_user_status", &self.test_user_status)
+            .field("roles", &self.roles.len())
+            .field("login_email", &set(self.login_email.is_some()))
+            .field("email_confirmed", &self.email_confirmed)
+            .field("creation_ip", &set(self.creation_ip.is_some()))
+            .field("test_signal", &self.test_signal)
+            .field("permanently_suspended", &self.permanently_suspended)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EmailConfirmedState {
+    Grandfathered,
+    Excused,
+    Unconfirmed,
+    Confirmed,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CredFacts {
     pub is_high: Option<bool>,
+    #[serde(default)]
+    pub is_grey_badge: Option<bool>,
     pub verified_type: Option<String>,
     pub score: Option<f64>,
     pub follower_count: Option<i64>,
@@ -316,9 +457,21 @@ fn emit_user_signals(m: &mut BTreeMap<String, String>, s: &UserFacts) {
             "gizmoduck_is_affiliate".into(),
             s.user.is_affiliate.to_string(),
         );
+        if s.user.is_verified_organization {
+            m.insert("gizmoduck_is_verified_organization".into(), "true".into());
+        }
+        if s.user.permanently_suspended {
+            m.insert("gizmoduck_permanently_suspended".into(), "true".into());
+        }
     }
 
     m.insert("cred_is_high".into(), fmt_opt_dbg(s.cred.is_high.as_ref()));
+    if s.cred.is_grey_badge == Some(true) {
+        m.insert(
+            "cred_is_grey_badge".into(),
+            fmt_opt_dbg(s.cred.is_grey_badge.as_ref()),
+        );
+    }
     m.insert(
         "cred_verified_type".into(),
         fmt_opt_dbg(s.cred.verified_type.as_deref()),
@@ -328,6 +481,34 @@ fn emit_user_signals(m: &mut BTreeMap<String, String>, s: &UserFacts) {
         "cred_follower_count".into(),
         fmt_opt_dbg(s.cred.follower_count.as_ref()),
     );
+
+    if s.invited_evidence.verdict != InvitedReply::NotAReply {
+        m.insert(
+            "user_invited_reply".into(),
+            s.invited_evidence.verdict.as_str().into(),
+        );
+        m.insert(
+            "user_invited_checked".into(),
+            s.invited_evidence.checked.to_string(),
+        );
+        m.insert(
+            "user_invited_verified_parents".into(),
+            s.invited_evidence.verified_parents.to_string(),
+        );
+        m.insert(
+            "user_invited_unknown".into(),
+            s.invited_evidence.unknown.to_string(),
+        );
+        if let Some(pid) = s.invited_evidence.matched_post_id {
+            m.insert("user_invited_matched_post_id".into(), pid.to_string());
+        }
+        if let Some(ppid) = s.invited_evidence.matched_parent_id {
+            m.insert("user_invited_matched_parent_id".into(), ppid.to_string());
+        }
+        if let Some(detail) = &s.invited_evidence.detail {
+            m.insert("user_invited_detail".into(), detail.clone());
+        }
+    }
 }
 
 fn emit_post_facts(m: &mut BTreeMap<String, String>, p: &PostFacts) {
@@ -338,6 +519,9 @@ fn emit_post_facts(m: &mut BTreeMap<String, String>, p: &PostFacts) {
         serde_json::to_string(&p.labels).unwrap_or_else(|_| "[]".into()),
     );
     emit_allowlist_block(m, "post_allowlist", &p.allowlist);
+    if p.invited != InvitedReply::NotAReply {
+        m.insert("post_invited_reply".into(), p.invited.as_str().into());
+    }
     emit_user_signals(m, &p.author);
 }
 
@@ -377,6 +561,9 @@ impl Facts {
                     .unwrap_or_default(),
                 allowlist: parse_allowlist_block(map, "post_allowlist"),
                 author: reconstruct_user_signals(map),
+                invited: map
+                    .get("post_invited_reply")
+                    .map_or(InvitedReply::NotAReply, |s| InvitedReply::parse(s)),
             }),
         };
 
@@ -409,6 +596,9 @@ fn reconstruct_user_signals(map: &BTreeMap<String, String>) -> UserFacts {
             is_blue_verified: parse_bool(map.get("gizmoduck_is_blue_verified")),
             verified_type: parse_dbg_opt_string(map.get("gizmoduck_verified_type")),
             is_affiliate: parse_bool(map.get("gizmoduck_is_affiliate")),
+            is_verified_organization: parse_bool(map.get("gizmoduck_is_verified_organization")),
+            permanently_suspended: parse_bool(map.get("gizmoduck_permanently_suspended")),
+            ..Default::default()
         }
     } else {
         GizmoduckFacts::default()
@@ -416,15 +606,43 @@ fn reconstruct_user_signals(map: &BTreeMap<String, String>) -> UserFacts {
 
     let cred = CredFacts {
         is_high: parse_dbg_opt_bool(map.get("cred_is_high")),
+        is_grey_badge: parse_dbg_opt_bool(map.get("cred_is_grey_badge")),
         verified_type: parse_dbg_opt_string(map.get("cred_verified_type")),
         score: parse_dbg_opt_f64(map.get("cred_score")),
         follower_count: parse_dbg_opt_i64(map.get("cred_follower_count")),
+    };
+
+    let invited_evidence = match map.get("user_invited_reply") {
+        Some(v) => UserInvitedEvidence {
+            verdict: InvitedReply::parse(v),
+            checked: map
+                .get("user_invited_checked")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            verified_parents: map
+                .get("user_invited_verified_parents")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            unknown: map
+                .get("user_invited_unknown")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            matched_post_id: map
+                .get("user_invited_matched_post_id")
+                .and_then(|s| s.parse().ok()),
+            matched_parent_id: map
+                .get("user_invited_matched_parent_id")
+                .and_then(|s| s.parse().ok()),
+            detail: map.get("user_invited_detail").cloned(),
+        },
+        None => UserInvitedEvidence::default(),
     };
 
     UserFacts {
         allowlist,
         user,
         cred,
+        invited_evidence,
     }
 }
 
@@ -508,6 +726,67 @@ mod tests {
     }
 
     #[test]
+    fn account_details_never_leave_the_lookup() {
+        let plain = GizmoduckFacts {
+            present: true,
+            labels: vec!["SpamHighRecall".into()],
+            ..Default::default()
+        };
+        let detailed = GizmoduckFacts {
+            test_user_status: Some("Temporary".into()),
+            roles: vec!["qa_test_role".into()],
+            login_email: Some("someone@test.example.com".into()),
+            email_confirmed: Some(EmailConfirmedState::Confirmed),
+            creation_ip: Some("203.0.113.9".into()),
+            test_signal: Some(crate::safety_checks::TestAccountSignal::EmailDomain),
+            ..plain.clone()
+        };
+        let facts = |entity: EntityType, user: &GizmoduckFacts| {
+            let account = UserFacts {
+                user: user.clone(),
+                ..Default::default()
+            };
+            Facts {
+                entity_type: entity,
+                entity_id: 7,
+                user_id: 7,
+                topic: "t".into(),
+                score: ScoreFacts::from_score(&ScoreResult::default()),
+                entity: match entity {
+                    EntityType::User => EntityFacts::User(account),
+                    EntityType::Post => EntityFacts::Post(PostFacts {
+                        author_id: 7,
+                        author: account,
+                        ..Default::default()
+                    }),
+                },
+                uas: None,
+            }
+        };
+        for entity in [EntityType::User, EntityType::Post] {
+            let with = facts(entity, &detailed);
+            assert_eq!(
+                with.to_additional_info_map(),
+                facts(entity, &plain).to_additional_info_map(),
+                "{entity:?}"
+            );
+            let shown = format!(
+                "{:?} {} {:?}",
+                with.to_additional_info_map(),
+                serde_json::to_string(&detailed).unwrap(),
+                with.user()
+            );
+            for secret in ["someone", "test.example.com", "203.0.113", "qa_test_role"] {
+                assert!(!shown.contains(secret), "{secret} in {shown}");
+            }
+        }
+        let old: GizmoduckFacts =
+            serde_json::from_str(r#"{"present":true,"suspended":false,"deactivated":false,"labels":[],"is_blue_verified":false,"verified_type":null,"is_affiliate":false,"user_type":null}"#)
+                .unwrap();
+        assert!(old.roles.is_empty() && old.login_email.is_none() && old.test_signal.is_none());
+    }
+
+    #[test]
     fn audit_map_omits_gizmoduck_keys_when_user_absent() {
         let facts = Facts {
             entity_type: EntityType::User,
@@ -519,6 +798,7 @@ mod tests {
                 allowlist: AllowlistFacts::default(),
                 user: GizmoduckFacts::default(),
                 cred: CredFacts::default(),
+                ..Default::default()
             }),
             uas: None,
         };
@@ -658,6 +938,7 @@ mod tests {
                     is_high: Some(false),
                     ..Default::default()
                 },
+                ..Default::default()
             }),
             uas: None,
         };
@@ -694,13 +975,16 @@ mod tests {
                     is_blue_verified: false,
                     verified_type: Some("Business".into()),
                     is_affiliate: false,
+                    ..Default::default()
                 },
                 cred: CredFacts {
                     is_high: Some(false),
+                    is_grey_badge: None,
                     verified_type: None,
                     score: Some(32.5),
                     follower_count: Some(320),
                 },
+                ..Default::default()
             }),
             uas: Some(r#"{"foo":"bar"}"#.into()),
         };
@@ -747,6 +1031,7 @@ mod tests {
                     score: Some(32.26),
                     ..Default::default()
                 },
+                ..Default::default()
             }),
             uas: None,
         };
@@ -840,6 +1125,7 @@ mod tests {
                     },
                     ..Default::default()
                 },
+                invited: InvitedReply::NotAReply,
             }),
             uas: None,
         };
@@ -1004,5 +1290,190 @@ mod tests {
         assert!(body.last_month.is_empty());
         assert_eq!(body.last_year.len(), 1);
         assert_eq!(body.activities().count(), 1);
+    }
+
+    #[test]
+    fn the_invited_answer_round_trips_and_only_replies_write_it() {
+        let score = ScoreResult {
+            user_id: 7,
+            entity_type: xai_abuse_proto::enforcement::EntityType::Post as i32,
+            entity_id: 70,
+            ..Default::default()
+        };
+        for invited in [
+            InvitedReply::Mentioned,
+            InvitedReply::RepliedTo,
+            InvitedReply::Quoted,
+            InvitedReply::ThreadOwner,
+            InvitedReply::NotInvited,
+            InvitedReply::Unknown,
+            InvitedReply::NotAReply,
+        ] {
+            let facts = Facts {
+                entity_type: EntityType::Post,
+                entity_id: 70,
+                user_id: 7,
+                topic: "t".into(),
+                score: ScoreFacts::from_score(&score),
+                entity: EntityFacts::Post(PostFacts {
+                    author_id: 7,
+                    invited,
+                    ..Default::default()
+                }),
+                uas: None,
+            };
+            let m = facts.to_additional_info_map();
+            assert_eq!(
+                m.get("post_invited_reply").map(String::as_str),
+                (invited != InvitedReply::NotAReply).then_some(invited.as_str()),
+            );
+            let back = Facts::from_additional_info_map(&m, &score, "t").unwrap();
+            let EntityFacts::Post(p) = back.entity else {
+                panic!("post")
+            };
+            assert_eq!(p.invited, invited);
+        }
+    }
+
+    #[test]
+    fn cred_is_grey_badge_round_trips_and_old_maps_parse_as_none() {
+        let user_score = ScoreResult {
+            user_id: 42,
+            ..Default::default()
+        };
+        let post_score = ScoreResult {
+            user_id: 42,
+            entity_type: xai_abuse_proto::enforcement::EntityType::Post as i32,
+            entity_id: 420,
+            ..Default::default()
+        };
+        for (entity, score) in [
+            (EntityType::User, &user_score),
+            (EntityType::Post, &post_score),
+        ] {
+            let make = |is_grey_badge: Option<bool>| {
+                let account = UserFacts {
+                    user: GizmoduckFacts {
+                        present: true,
+                        ..Default::default()
+                    },
+                    cred: CredFacts {
+                        is_high: is_grey_badge,
+                        is_grey_badge,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                Facts {
+                    entity_type: entity,
+                    entity_id: if entity == EntityType::Post { 420 } else { 42 },
+                    user_id: 42,
+                    topic: "t".into(),
+                    score: ScoreFacts::from_score(score),
+                    entity: match entity {
+                        EntityType::User => EntityFacts::User(account),
+                        EntityType::Post => EntityFacts::Post(PostFacts {
+                            author_id: 42,
+                            author: account,
+                            ..Default::default()
+                        }),
+                    },
+                    uas: None,
+                }
+            };
+
+            let grey = make(Some(true));
+            let m = grey.to_additional_info_map();
+            assert_eq!(
+                m.get("cred_is_grey_badge").map(String::as_str),
+                Some("Some(true)")
+            );
+            let back = Facts::from_additional_info_map(&m, score, "t").unwrap();
+            assert_eq!(back.cred().is_grey_badge, Some(true), "{entity:?}");
+            assert_eq!(back.cred().is_high, Some(true), "{entity:?}");
+
+            for absent in [Some(false), None] {
+                let m = make(absent).to_additional_info_map();
+                assert!(
+                    !m.contains_key("cred_is_grey_badge"),
+                    "{entity:?} {absent:?}"
+                );
+                let back = Facts::from_additional_info_map(&m, score, "t").unwrap();
+                assert_eq!(back.cred().is_grey_badge, None, "{entity:?} {absent:?}");
+            }
+        }
+
+        let mut legacy = BTreeMap::new();
+        legacy.insert("cred_is_high".into(), "Some(true)".into());
+        legacy.insert("cred_verified_type".into(), "None".into());
+        legacy.insert("cred_score".into(), "Some(60.0)".into());
+        legacy.insert("cred_follower_count".into(), "Some(483)".into());
+        let parsed = Facts::from_additional_info_map(&legacy, &user_score, "t").unwrap();
+        assert_eq!(parsed.cred().is_high, Some(true));
+        assert_eq!(parsed.cred().is_grey_badge, None);
+
+        legacy.insert("cred_is_grey_badge".into(), "Some(false)".into());
+        let parsed = Facts::from_additional_info_map(&legacy, &user_score, "t").unwrap();
+        assert_eq!(parsed.cred().is_grey_badge, Some(false));
+
+        let old: CredFacts = serde_json::from_str(
+            r#"{"is_high":true,"verified_type":null,"score":60.0,"follower_count":483}"#,
+        )
+        .unwrap();
+        assert_eq!(old.is_high, Some(true));
+        assert_eq!(old.is_grey_badge, None);
+    }
+
+    #[test]
+    fn user_invited_evidence_round_trips_and_default_emits_no_keys() {
+        let score = ScoreResult {
+            user_id: 55,
+            ..Default::default()
+        };
+        let plain = Facts {
+            entity_type: EntityType::User,
+            entity_id: 55,
+            user_id: 55,
+            topic: "t".into(),
+            score: ScoreFacts::from_score(&score),
+            entity: EntityFacts::User(UserFacts::default()),
+            uas: None,
+        };
+        let plain_map = plain.to_additional_info_map();
+        assert!(!plain_map.contains_key("user_invited_reply"));
+
+        let evidence = UserInvitedEvidence {
+            verdict: InvitedReply::Quoted,
+            checked: 8,
+            verified_parents: 6,
+            unknown: 1,
+            matched_post_id: Some(700),
+            matched_parent_id: Some(800),
+            detail: None,
+        };
+        let with_evidence = Facts {
+            entity_type: EntityType::User,
+            entity_id: 55,
+            user_id: 55,
+            topic: "t".into(),
+            score: ScoreFacts::from_score(&score),
+            entity: EntityFacts::User(UserFacts {
+                invited_evidence: evidence.clone(),
+                ..Default::default()
+            }),
+            uas: None,
+        };
+        let map = with_evidence.to_additional_info_map();
+        assert_eq!(map["user_invited_reply"], "quoted");
+        assert_eq!(map["user_invited_checked"], "8");
+        assert_eq!(map["user_invited_verified_parents"], "6");
+        assert_eq!(map["user_invited_unknown"], "1");
+        assert_eq!(map["user_invited_matched_post_id"], "700");
+        assert_eq!(map["user_invited_matched_parent_id"], "800");
+        let parsed = Facts::from_additional_info_map(&map, &score, "t").unwrap();
+        let EntityFacts::User(u) = parsed.entity else {
+            panic!("expected User");
+        };
+        assert_eq!(u.invited_evidence, evidence);
     }
 }

@@ -19,6 +19,7 @@ class OaiModelConfig(BaseModel):
     timeout: int = 300
     temperature: float = 0.0001
     max_tokens: int = 8092
+    max_retries: int = 0
 
 
 class EapiModelConfig(BaseModel):
@@ -31,4 +32,6 @@ class EapiModelConfig(BaseModel):
     api_host: str = ""
     log_reasoning_trace: bool = False
     enable_search: bool = False
+    open_search: bool = False
+    x_search: bool = False
     reasoning_effort: str | None = None

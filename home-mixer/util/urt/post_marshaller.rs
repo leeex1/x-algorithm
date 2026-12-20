@@ -1,10 +1,11 @@
 use super::client_event::{post_client_event_info, served_type_component};
 use xai_home_mixer_proto::ScoredPost;
 use xai_urt_thrift::entry::{TimelineEntry, TimelineEntryContent};
+use xai_urt_thrift::frame;
 use xai_urt_thrift::item::{TimelineItem, TimelineItemContent};
 use xai_urt_thrift::metadata::{
     ClientEventInfo, ContextType, FeedbackInfo, TopicFeedbackContext, TweetContext,
-    TweetContextDetails,
+    TweetContextDetails, Url, UrlType,
 };
 use xai_urt_thrift::tweet::{Tweet, TweetDisplayType, TweetFacepile};
 
@@ -51,6 +52,7 @@ pub(super) fn make_tweet_helper(
         destination: None,
         ssp_metadata: None,
         tweet_facepile,
+        supplementary_frame: None,
     }
 }
 
@@ -72,17 +74,39 @@ pub(super) fn tweet_context_from_post(post: &ScoredPost) -> Option<TweetContext>
     if !is_standalone_original_post(post) {
         return None;
     }
-    let topic = post.topic_feedback_topic.as_ref()?;
+    if let Some(topic) = post.topic_feedback_topic.as_ref().filter(|t| !t.is_empty()) {
+        return Some(TweetContext {
+            context_type: ContextType::TOPIC,
+            text: topic.clone(),
+            context_image_urls: None,
+            landing_url: None,
+            context: Some(TweetContextDetails::TopicFeedbackContext(
+                TopicFeedbackContext {
+                    topic: Some(topic.clone()),
+                    url: None,
+                    topic_id: post.topic_feedback_topic_id.clone(),
+                },
+            )),
+            icon: None,
+        });
+    }
+    let trend = post.ai_trend_name.as_ref().filter(|t| !t.is_empty())?;
+    let trend_id = post.ai_trend_id.as_ref().filter(|id| !id.is_empty())?;
+    let landing_url = Url {
+        url_type: UrlType::EXTERNAL_URL,
+        url: format!("https://x.com/i/trending/{trend_id}"),
+        urt_endpoint_options: None,
+    };
     Some(TweetContext {
         context_type: ContextType::TOPIC,
-        text: topic.clone(),
+        text: trend.clone(),
         context_image_urls: None,
-        landing_url: None,
+        landing_url: Some(landing_url.clone()),
         context: Some(TweetContextDetails::TopicFeedbackContext(
             TopicFeedbackContext {
-                topic: Some(topic.clone()),
-                url: None,
-                topic_id: post.topic_feedback_topic_id.clone(),
+                topic: Some(trend.clone()),
+                url: Some(landing_url),
+                topic_id: None,
             },
         )),
         icon: None,
@@ -103,7 +127,15 @@ pub(super) fn marshal_post(
 ) -> TimelineEntry {
     let component = served_type_component(post.served_type);
     let cei = post_client_event_info(&component, post, sort_index as i32);
-    let tweet = make_tweet_helper(post.tweet_id, None, tweet_context_from_post(post));
+    let mut tweet = make_tweet_helper(post.tweet_id, None, tweet_context_from_post(post));
+    tweet.supplementary_frame = post.supplementary_frame.as_ref().map(|f| {
+        frame::Frame::new(
+            f.payload.clone(),
+            f.height as i16,
+            f.is_dismissible,
+            f.placement_id,
+        )
+    });
     TimelineEntry {
         entry_id: format!("{}-{}", ENTRY_NAMESPACE_TWEET, post.tweet_id),
         sort_index,

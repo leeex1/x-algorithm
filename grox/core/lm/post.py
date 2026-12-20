@@ -40,19 +40,21 @@ class PostRenderer:
         max_media: int | None = None,
         include_reply_to: bool = False,
         cards_note_override: str | None = None,
+        include_follower_count: bool = False,
+        include_bio: bool = False,
+        include_media_tags: bool = False,
+        include_self_replies: bool = False,
     ) -> list[Content]:
         indent_str = ">" + (" " * indent) if indent > 0 else ""
         res = []
         if not post.user:
             post.user = User(name="unknown", handle="unknown")
-        res.append(f"\n{indent_str}Metadata: {post.user.name} @{post.user.handle}")
-        all_media = list(post.media or []) + list(post.url_videos or [])
-        if all_media:
-            res.append(f"\n{indent_str}Media:")
-            if max_media is not None:
-                all_media = all_media[:max_media]
-            for idx, m in enumerate(all_media):
-                res.extend(m.to_convo(idx))
+        res.append(f"\n{indent_str}User Handle: @{post.user.handle}")
+        if include_follower_count and post.user.follower_count is not None:
+            res.append(f"\n{indent_str}User Follower Count: {post.user.follower_count}")
+        res.append(f'\n{indent_str}User Name: "{post.user.name}"')
+        if include_bio and post.user.bio:
+            res.append(f'\n{indent_str}User Bio: "{post.user.bio}"')
         formatted_text = (
             post.full_text.replace("\n", f"\n{indent_str}") if post.full_text else ""
         )
@@ -67,10 +69,21 @@ class PostRenderer:
             reply_handles = get_replies_handle_string(post)
             res.append(f"\n{indent_str}Replying to: {reply_handles}")
         res.append(f"\n{indent_str}Text: {formatted_text}")
-        if post.urls:
-            res.append(
-                f"\n{indent_str}The Post contains these URLs: {', '.join(post.urls)}"
-            )
+        tagged = [
+            f"@{u.handle}" for u in post.media_tag_mentioned_users or [] if u.handle
+        ]
+        if include_media_tags and tagged:
+            res.append(f"\n{indent_str}Media tagged accounts: {' '.join(tagged)}")
+        urls = [url for url in post.urls or [] if url]
+        if urls:
+            res.append(f"\n{indent_str}The Post contains these URLs: {', '.join(urls)}")
+        all_media = list(post.media or []) + list(post.url_videos or [])
+        if all_media:
+            res.append(f"\n{indent_str}Media:")
+            if max_media is not None:
+                all_media = all_media[:max_media]
+            for idx, m in enumerate(all_media):
+                res.extend(m.to_convo(idx))
         if post.broadcast_metadata:
             res.extend(post.broadcast_metadata.to_convo())
         if cards_note_override is not None:
@@ -79,6 +92,12 @@ class PostRenderer:
             res.append(f"\n{indent_str}This post has the following cards attached: ")
             for cardV2 in post.cardsV2:
                 res.extend(cardV2.to_convo())
+        if post.grok_share_metadatas:
+            res.append(
+                f"\n{indent_str}This post includes a shared Grok conversation. The conversation messages are as rendered below:"
+            )
+            for grok_share in post.grok_share_metadatas:
+                res.extend(grok_share.to_convo())
         if post.article_metadata:
             res.append(f"\n{indent_str}[Article Post] This post is an Article.")
             res.extend(post.article_metadata.to_convo())
@@ -86,12 +105,29 @@ class PostRenderer:
             res.extend(post.list_metadata.to_convo())
         if post.chat_group_metadata:
             res.extend(post.chat_group_metadata.to_convo())
+        if post.space_metadata:
+            res.extend(post.space_metadata.to_convo())
         if post.quoted_post:
+            quoted_user = post.quoted_post.user
+            by = (
+                f" by @{quoted_user.handle}"
+                if quoted_user and quoted_user.handle
+                else ""
+            )
+            if by and post.user and post.user.handle == quoted_user.handle:
+                by += " (this Post's author, quoting their OWN post)"
             res.append(
-                f"\n\n{indent_str}This Post quotes Post {post.quoted_post.id}\n\n"
+                f"\n\n{indent_str}This Post quotes Post {post.quoted_post.id}{by};"
+                " the quoted content below is embedded within this Post\n\n"
             )
             res.extend(
-                cls.render(post.quoted_post, indent=indent + 4, max_media=max_media)
+                cls.render(
+                    post.quoted_post,
+                    indent=indent + 4,
+                    max_media=max_media,
+                    include_follower_count=include_follower_count,
+                    include_bio=include_bio,
+                )
             )
         if post.descendants:
             res.append(
@@ -101,11 +137,29 @@ class PostRenderer:
                 res.extend(
                     cls.render(descendant_post, indent=indent + 4, max_media=max_media)
                 )
+        if post.combined_view:
+            res.append(
+                f"\n\n{indent_str}Sometimes user slice one picture across the post's images. So all of the post's images are attached"
+                " side by side as one view, in the order X shows them, for reference\n\n"
+            )
+            res.extend(post.combined_view.to_convo())
         if post.screenshot:
             res.append(
                 f"\n\n{indent_str}Sometimes user present their content by combining multiple images to one view. So screenshot is attached for reference\n\n"
             )
             res.extend(post.screenshot.to_convo())
+        if include_self_replies and post.self_replies:
+            author_label = (
+                f" by @{post.user.handle}" if post.user and post.user.handle else ""
+            )
+            res.append(
+                f"\n\n{indent_str}Author Self-Reply{author_label}"
+                " (SEPARATE reply NOT shown in the original post — readers must click into the post to see this):\n\n"
+            )
+            for self_reply in post.self_replies:
+                res.extend(
+                    cls.render(self_reply, indent=indent + 4, max_media=max_media)
+                )
         return [m for m in res if m]
 
 

@@ -4,32 +4,34 @@ use crate::candidate_pipeline::phoenix_candidate_pipeline::PhoenixCandidatePipel
 use crate::candidate_pipeline::phoenix_scores_pipeline::PhoenixScoresPipeline;
 use crate::candidate_pipeline::ranked_following_candidate_pipeline::RankedFollowingCandidatePipeline;
 use crate::clients::gizmoduck_client::{
-    GizmoduckClient, MockGizmoduckClient, ProdGizmoduckClient, ViewerData,
+    GizmoduckClient, MockGizmoduckClient, ProdGizmoduckClient, QueryFields, ViewerData,
 };
 use crate::clients::resurrection_date_client::{
-    compute_resurrection_fs_fields, MockResurrectionDateClient, ProdResurrectionDateClient,
-    ResurrectionDateClient,
+    MockResurrectionDateClient, ProdResurrectionDateClient, ResurrectionDateClient,
 };
 use crate::following_feed_server::FollowingFeedServer;
 use crate::for_you_server::ForYouFeedServer;
 use crate::models::candidate::PostCandidate;
+use crate::models::fs_recipient::FsRecipientInputs;
 use crate::models::query::{RequestType, ScoredPostsQuery};
 use crate::params;
 use crate::phoenix_scores_server::{build_query_builder_input, PhoenixScoresServer};
 use crate::ranked_following_feed_server::RankedFollowingFeedServer;
 use crate::scored_posts_server::{build_debug_json, ScoredPostsServer};
+use crate::util::retry::connect_with_retry;
+use crate::util::strato_context;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status};
 use tracing::{info_span, Instrument};
 use xai_candidate_pipeline::candidate_pipeline::PipelineResult;
+use xai_candidate_pipeline::component_library::clients::{JetfuelClient, ProdJetfuelClient};
 use xai_candidate_pipeline::component_library::utils::{
-    creation_epoch_days, days_since_creation, duration_since_creation_opt, generate_request_id,
-    non_zero, resolve_request_id,
+    generate_request_id, non_zero, resolve_request_id,
 };
 use xai_decider::{Decider, DeciderStore};
-use xai_feature_switches::{FeatureSwitches, RecipientBuilder};
+use xai_feature_switches::FeatureSwitches;
 use xai_home_mixer_proto as pb;
 use xai_home_mixer_proto::{
     DebugPhoenixScoresResponse, DebugScoredPostsResponse, FollowingFeedResponse,
@@ -38,8 +40,10 @@ use xai_home_mixer_proto::{
 };
 use xai_pipeline_tracing::{extract_b3_info, B3RequestInfo};
 use xai_recsys_proto::{network_type_string_to_enum, timezone_string_to_enum};
+use xai_safety_label_store_client::{ProdTweetSafetyLabelClient, TweetSafetyLabelClient};
 use xai_urt_thrift::cursor_utils;
 use xai_urt_thrift::operation::CursorType;
+use xai_visibility_filtering::vf_client::{VfClient, XaiVfClient};
 use xai_x_rpc::wily_lookup_service::ShardCoordinate;
 
 const VIEWER_ROLES_TIMEOUT_MS: u64 = 200;
@@ -52,7 +56,9 @@ pub struct RequestContext {
 
 pub(crate) struct PipelineOutput {
     pub scored_posts: Vec<ScoredPost>,
+    pub video_carousel: Option<pb::VideoCarouselModule>,
     pub pipeline_result: PipelineResult<ScoredPostsQuery, PostCandidate>,
+    pub pipeline_trace: Option<pb::PipelineTrace>,
 }
 
 pub struct HomeMixerConfig {
@@ -94,20 +100,47 @@ impl QueryBuilder {
         let in_network_only =
             proto_query.in_network_only || viewer_data.allow_for_you_recommendations == Some(false);
 
-        let params = self.evaluate_feature_switches(
-            &proto_query,
-            request_type,
-            &viewer_data.roles,
-            viewer_data.has_phone_number,
+        let fs_recipient_inputs = FsRecipientInputs {
+            user_id: proto_query.viewer_id,
+            country_code: proto_query.country_code.clone(),
+            language_code: proto_query.language_code.clone(),
+            client_app_id: proto_query.client_app_id as i64,
+            client_version: proto_query
+                .device_status
+                .as_ref()
+                .map(|d| d.client_version.clone()),
+            user_roles: viewer_data.roles.clone(),
+            datacenter: self.datacenter.clone(),
+            has_phone_number: viewer_data.has_phone_number,
+            subscription_level: viewer_data.subscription_level,
+            follower_count: viewer_data.follower_count,
             resurrection_time_ms,
-            &fs_overrides,
-        );
+            product: request_type.to_string(),
+            now_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64,
+            fs_overrides,
+        };
+        let params = self.evaluate_feature_switches(&fs_recipient_inputs);
 
         let push_to_home_post_id = non_zero(proto_query.push_to_home_post_id);
         let device_status = proto_query.device_status.unwrap_or_default();
+        let time_zone_name = device_status.time_zone;
+        let device_state = crate::models::query::DeviceState {
+            battery_level: device_status.battery_level,
+            is_charging: device_status.is_charging,
+            brightness_level: device_status.brightness_level,
+            video_muted: device_status.video_muted,
+            volume_level: device_status.volume_level,
+            audio_route: device_status.audio_route.clone(),
+            curr_session_time: device_status.curr_session_time,
+            curr_session_depth: device_status.curr_session_depth,
+            prev_session_gap: device_status.prev_session_gap,
+        };
         let prediction_id = generate_request_id();
         let request_id = resolve_request_id(proto_query.request_id);
-        let is_shadow_traffic = crate::util::shadow::is_shadow_traffic(&params, request_id);
+        let is_shadow_traffic = crate::util::shadow::is_shadow_traffic(&params, prediction_id);
         let mut query = ScoredPostsQuery::new(
             proto_query.viewer_id,
             proto_query.client_app_id,
@@ -129,7 +162,7 @@ impl QueryBuilder {
             prediction_id,
             device_status.ip_address,
             device_status.user_agent,
-            timezone_string_to_enum(device_status.time_zone.as_ref()),
+            timezone_string_to_enum(time_zone_name.as_ref()),
             network_type_string_to_enum(device_status.device_network_type.as_ref()),
             device_status.client_version,
             device_status.device_id,
@@ -139,10 +172,16 @@ impl QueryBuilder {
             is_shadow_traffic,
             proto_query.is_preview,
             viewer_data.age_in_years,
+            viewer_data.created_at_msec,
             push_to_home_post_id,
         );
+        query.time_zone_name = time_zone_name;
         query.request_type = request_type;
+        query.device_state = device_state;
         query.resurrection_time_ms = resurrection_time_ms;
+        query.fs_recipient_inputs = Some(fs_recipient_inputs);
+        query.is_under_the_hood_request =
+            proto_query.is_under_the_hood_request && query.params.get(params::EnableUnderTheHood);
 
         query.dsp_client_context = proto_query.dsp_client_context;
 
@@ -163,59 +202,18 @@ impl QueryBuilder {
 
     fn evaluate_feature_switches(
         &self,
-        proto_query: &pb::ScoredPostsQuery,
-        request_type: RequestType,
-        user_roles: &[String],
-        has_phone_number: bool,
-        resurrection_time_ms: Option<i64>,
-        fs_overrides: &std::collections::HashMap<String, String>,
+        inputs: &FsRecipientInputs,
     ) -> xai_feature_switches::Params {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let account_age_days = days_since_creation(proto_query.viewer_id);
-        let account_creation_date = creation_epoch_days(proto_query.viewer_id);
-        let account_age_minutes = duration_since_creation_opt(proto_query.viewer_id)
-            .map(|age| (age.as_secs() / 60) as i64);
+        let mut results = self.feature_switches.match_recipient(&inputs.recipient());
 
-        let (user_resurrected_date, days_since_resurrection) =
-            compute_resurrection_fs_fields(now_ms, resurrection_time_ms);
-        let minutes_since_resurrection = resurrection_time_ms
-            .filter(|&t| t >= 0)
-            .map(|t| (now_ms - t) / 60_000);
-        let client_version = proto_query
-            .device_status
-            .as_ref()
-            .map(|d| d.client_version.as_str());
-
-        let recipient = RecipientBuilder::new()
-            .user_id(proto_query.viewer_id)
-            .country(&proto_query.country_code)
-            .language(&proto_query.language_code)
-            .client_app_id(proto_query.client_app_id as i64)
-            .client_version_opt(client_version)
-            .user_roles(user_roles.iter().cloned())
-            .custom_string("datacenter", &self.datacenter)
-            .custom_i64("account_age_days", account_age_days)
-            .custom_i64("account_creation_date", account_creation_date)
-            .custom_bool("has_phone_number", has_phone_number)
-            .custom_string("product", request_type.to_string())
-            .custom_opt_i64("user_resurrected_date", user_resurrected_date)
-            .custom_opt_i64("days_since_resurrection", days_since_resurrection)
-            .custom_opt_i64("account_age_minutes", account_age_minutes)
-            .custom_opt_i64("minutes_since_resurrection", minutes_since_resurrection)
-            .build();
-        let mut results = self.feature_switches.match_recipient(&recipient);
-
-        if !fs_overrides.is_empty() {
-            for (key, value) in fs_overrides {
+        if !inputs.fs_overrides.is_empty() {
+            for (key, value) in &inputs.fs_overrides {
                 results.override_fs(key.clone(), value);
             }
             tracing::info!(
                 "Applied {} FS overrides: {:?}",
-                fs_overrides.len(),
-                fs_overrides.keys().collect::<Vec<_>>()
+                inputs.fs_overrides.len(),
+                inputs.fs_overrides.keys().collect::<Vec<_>>()
             );
         }
 
@@ -225,7 +223,19 @@ impl QueryBuilder {
     async fn fetch_viewer_data(&self, viewer_id: u64) -> ViewerData {
         match tokio::time::timeout(
             std::time::Duration::from_millis(VIEWER_ROLES_TIMEOUT_MS),
-            self.gizmoduck_client.get_viewer_data(viewer_id),
+            self.gizmoduck_client.get_viewer_data_with_fields(
+                viewer_id,
+                &[
+                    QueryFields::ROLES,
+                    QueryFields::MUTE_SETTINGS,
+                    QueryFields::COUNTS,
+                    QueryFields::SAFETY,
+                    QueryFields::EXTENDED_PROFILE,
+                    QueryFields::ACCOUNT,
+                    QueryFields::DEVICES,
+                    QueryFields::EXTENDED_ACCOUNT,
+                ],
+            ),
         )
         .await
         {
@@ -328,9 +338,11 @@ impl pb::scored_posts_service_server::ScoredPostsService for ScoredPostsServer {
             .await?;
         let RequestContext {
             b3_info,
-            query,
+            mut query,
             root_span,
         } = ctx;
+        query.return_backbone_scores = true;
+        query.is_debug_request = true;
         let output = self.run_pipeline(query).instrument(root_span).await?;
 
         let debug_json = build_debug_json(&output.pipeline_result);
@@ -338,6 +350,7 @@ impl pb::scored_posts_service_server::ScoredPostsService for ScoredPostsServer {
         let mut response = Response::new(DebugScoredPostsResponse {
             scored_posts: output.scored_posts,
             debug_json,
+            pipeline_trace: output.pipeline_trace,
         });
         b3_info.inject_trace_response_header(&mut response);
         Ok(response)
@@ -375,6 +388,7 @@ impl pb::for_you_feed_service_server::ForYouFeedService for ForYouFeedServer {
 
         let mut response = Response::new(ForYouFeedResponse {
             items: output.items,
+            pipeline_trace: output.pipeline_trace,
         });
         b3_info.inject_trace_response_header(&mut response);
         Ok(response)
@@ -385,6 +399,7 @@ impl pb::for_you_feed_service_server::ForYouFeedService for ForYouFeedServer {
         &self,
         request: Request<pb::ForYouFeedQuery>,
     ) -> Result<Response<ForYouFeedUrtResponse>, Status> {
+        let strato_ctx = strato_context::parse(request.metadata()).unwrap_or_default();
         let b3_info = extract_b3_info(request.metadata());
         let feed_query = request.into_inner();
         let proto_query = feed_query
@@ -392,7 +407,7 @@ impl pb::for_you_feed_service_server::ForYouFeedService for ForYouFeedServer {
             .ok_or_else(|| Status::invalid_argument("query must be specified"))?;
         let cursor_str = proto_query.cursor.clone();
         let request_context = proto_query.request_context.clone();
-        let is_polling = proto_query.is_polling;
+        let is_polling = strato_ctx.is_polling || proto_query.is_polling;
         let ctx = self
             .query_builder
             .build(
@@ -411,6 +426,8 @@ impl pb::for_you_feed_service_server::ForYouFeedService for ForYouFeedServer {
 
         query.request_context = request_context;
         query.is_polling = is_polling;
+        query.mobile_device_id = strato_ctx.mobile_device_id;
+        query.mobile_device_ad_id = strato_ctx.ad_id;
         if !cursor_str.is_empty() {
             match cursor_utils::decode_ordered_cursor(&cursor_str) {
                 Ok(Some(c)) => {
@@ -459,13 +476,15 @@ impl pb::for_you_feed_service_server::ForYouFeedService for ForYouFeedServer {
             .await?;
         let RequestContext {
             b3_info,
-            query,
+            mut query,
             root_span,
         } = ctx;
+        query.return_backbone_scores = true;
         let output = self.get_for_you_feed(query).instrument(root_span).await?;
 
         let mut response = Response::new(ForYouFeedResponse {
             items: output.items,
+            pipeline_trace: output.pipeline_trace,
         });
         b3_info.inject_trace_response_header(&mut response);
         Ok(response)
@@ -476,6 +495,7 @@ impl pb::for_you_feed_service_server::ForYouFeedService for ForYouFeedServer {
         &self,
         request: Request<pb::DebugForYouFeedQuery>,
     ) -> Result<Response<ForYouFeedUrtResponse>, Status> {
+        let strato_ctx = strato_context::parse(request.metadata()).unwrap_or_default();
         let mut b3_info = extract_b3_info(request.metadata());
         b3_info.force_sample();
 
@@ -486,7 +506,7 @@ impl pb::for_you_feed_service_server::ForYouFeedService for ForYouFeedServer {
             .ok_or_else(|| Status::invalid_argument("query must be specified"))?;
         let cursor_str = proto_query.cursor.clone();
         let request_context = proto_query.request_context.clone();
-        let is_polling = proto_query.is_polling;
+        let is_polling = strato_ctx.is_polling || proto_query.is_polling;
         let ctx = self
             .query_builder
             .build(
@@ -503,8 +523,11 @@ impl pb::for_you_feed_service_server::ForYouFeedService for ForYouFeedServer {
             root_span,
         } = ctx;
 
+        query.return_backbone_scores = true;
         query.request_context = request_context;
         query.is_polling = is_polling;
+        query.mobile_device_id = strato_ctx.mobile_device_id;
+        query.mobile_device_ad_id = strato_ctx.ad_id;
         if !cursor_str.is_empty() {
             match cursor_utils::decode_ordered_cursor(&cursor_str) {
                 Ok(Some(c)) => {
@@ -538,6 +561,7 @@ impl pb::ranked_following_feed_service_server::RankedFollowingFeedService
         &self,
         request: Request<pb::RankedFollowingFeedQuery>,
     ) -> Result<Response<RankedFollowingFeedUrtResponse>, Status> {
+        let strato_ctx = strato_context::parse(request.metadata()).unwrap_or_default();
         let b3_info = extract_b3_info(request.metadata());
         let feed_query = request.into_inner();
         let proto_query = feed_query
@@ -545,7 +569,7 @@ impl pb::ranked_following_feed_service_server::RankedFollowingFeedService
             .ok_or_else(|| Status::invalid_argument("query must be specified"))?;
         let cursor_str = proto_query.cursor.clone();
         let request_context = proto_query.request_context.clone();
-        let is_polling = proto_query.is_polling;
+        let is_polling = strato_ctx.is_polling || proto_query.is_polling;
         let ctx = self
             .query_builder
             .build(
@@ -565,6 +589,8 @@ impl pb::ranked_following_feed_service_server::RankedFollowingFeedService
         query.in_network_only = true;
         query.request_context = request_context;
         query.is_polling = is_polling;
+        query.mobile_device_id = strato_ctx.mobile_device_id;
+        query.mobile_device_ad_id = strato_ctx.ad_id;
         if !cursor_str.is_empty() {
             match cursor_utils::decode_ordered_cursor(&cursor_str) {
                 Ok(Some(c)) => {
@@ -616,6 +642,7 @@ impl pb::ranked_following_feed_service_server::RankedFollowingFeedService
             mut query,
             root_span,
         } = ctx;
+        query.return_backbone_scores = true;
         query.in_network_only = true;
         let output = self
             .get_ranked_following_feed(query)
@@ -637,6 +664,7 @@ impl pb::following_feed_service_server::FollowingFeedService for FollowingFeedSe
         &self,
         request: Request<pb::FollowingFeedQuery>,
     ) -> Result<Response<FollowingFeedUrtResponse>, Status> {
+        let strato_ctx = strato_context::parse(request.metadata()).unwrap_or_default();
         let b3_info = extract_b3_info(request.metadata());
         let feed_query = request.into_inner();
         let proto_query = feed_query
@@ -644,7 +672,7 @@ impl pb::following_feed_service_server::FollowingFeedService for FollowingFeedSe
             .ok_or_else(|| Status::invalid_argument("query must be specified"))?;
         let cursor_str = proto_query.cursor.clone();
         let request_context = proto_query.request_context.clone();
-        let is_polling = proto_query.is_polling;
+        let is_polling = strato_ctx.is_polling || proto_query.is_polling;
         let ctx = self
             .query_builder
             .build(
@@ -664,6 +692,8 @@ impl pb::following_feed_service_server::FollowingFeedService for FollowingFeedSe
         query.in_network_only = true;
         query.request_context = request_context;
         query.is_polling = is_polling;
+        query.mobile_device_id = strato_ctx.mobile_device_id;
+        query.mobile_device_ad_id = strato_ctx.ad_id;
         if !cursor_str.is_empty() {
             match cursor_utils::decode_ordered_cursor(&cursor_str) {
                 Ok(Some(c)) => {
@@ -715,6 +745,7 @@ impl pb::following_feed_service_server::FollowingFeedService for FollowingFeedSe
             mut query,
             root_span,
         } = ctx;
+        query.return_backbone_scores = true;
         query.in_network_only = true;
         let output = self.get_following_feed(query).instrument(root_span).await?;
 
@@ -819,9 +850,31 @@ impl xai_x_service_builder::XService for HomeMixerServer {
             config,
         } = ctx;
 
+        let (xai_vf_client, vf_safety_labels_client) = tokio::join!(
+            async {
+                Arc::new(
+                    connect_with_retry("XaiVfClient", || XaiVfClient::connect(&datacenter))
+                        .await
+                        .expect("Failed to create XAI VF client"),
+                ) as Arc<dyn VfClient + Send + Sync>
+            },
+            async {
+                Arc::new(
+                    connect_with_retry("ProdTweetSafetyLabelClient", || {
+                        ProdTweetSafetyLabelClient::new(&datacenter)
+                    })
+                    .await
+                    .expect("Failed to create VF SafetyLabels client")
+                    .with_timeout_ms(500)
+                    .with_max_batch_size(100),
+                ) as Arc<dyn TweetSafetyLabelClient>
+            },
+        );
+
         let (
             gizmoduck_client,
             resurrection_date_client,
+            jetfuel_client,
             phoenix_candidate_pipeline,
             phoenix_scores_pipeline,
         ) = tokio::join!(
@@ -845,12 +898,21 @@ impl xai_x_service_builder::XService for HomeMixerServer {
             },
             async {
                 Arc::new(
+                    ProdJetfuelClient::new(&datacenter)
+                        .await
+                        .expect("Failed to create Jetfuel client"),
+                ) as Arc<dyn JetfuelClient>
+            },
+            async {
+                Arc::new(
                     PhoenixCandidatePipeline::prod(
                         config.shard_coordinate,
                         &datacenter,
                         feature_switches.clone(),
                         &config.phoenix_xds,
                         &config.vm_ranker_xds,
+                        Arc::clone(&xai_vf_client),
+                        Arc::clone(&vf_safety_labels_client),
                     )
                     .await,
                 )
@@ -883,16 +945,18 @@ impl xai_x_service_builder::XService for HomeMixerServer {
         let (for_you_pipeline, ranked_following_pipeline, following_pipeline) = tokio::join!(
             ForYouCandidatePipeline::new(
                 Arc::clone(&scored_posts),
+                Arc::clone(&jetfuel_client),
                 config.shard_coordinate,
                 &datacenter,
             ),
             RankedFollowingCandidatePipeline::new(Arc::clone(&scored_posts), &datacenter),
-            FollowingCandidatePipeline::new(&datacenter),
+            FollowingCandidatePipeline::new(&datacenter, xai_vf_client, vf_safety_labels_client),
         );
 
         let for_you = Arc::new(ForYouFeedServer::new(
             query_builder.clone(),
             for_you_pipeline,
+            jetfuel_client,
         ));
 
         let ranked_following = Arc::new(RankedFollowingFeedServer::new(

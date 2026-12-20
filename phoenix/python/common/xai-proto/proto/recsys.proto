@@ -4,6 +4,10 @@ syntax = "proto3";
 
 package xai.recsys.v1;
 
+option java_package = "com.x.user_action_sequence";
+option java_outer_classname = "proto_java";
+option java_multiple_files = true;
+
 service RecsysPredictor {
   rpc PredictNextActions(PredictNextActionsRequest)
       returns (PredictNextActionsResponse) {}
@@ -15,7 +19,38 @@ service RecsysRetrievalPredictor {
   rpc RetrieveTopKCandidates(RetrieveTopKCandidatesRequest)
       returns (RetrieveTopKCandidatesResponse) {}
 
+  rpc ScorePosts(ScorePostsRequest) returns (ScorePostsResponse) {}
+
+  rpc RetrieveTopKUsers(RetrieveTopKUsersRequest)
+      returns (RetrieveTopKUsersResponse) {}
+
   rpc ReloadModel(ReloadModelRequest) returns (ReloadModelResponse) {}
+}
+
+enum FeedRequestContext {
+  FEED_REQUEST_CONTEXT_UNKNOWN = 0;
+  FEED_REQUEST_CONTEXT_OTHER = 1;
+  FEED_REQUEST_CONTEXT_LAUNCH = 2;
+  FEED_REQUEST_CONTEXT_FOREGROUND = 3;
+  FEED_REQUEST_CONTEXT_FOREGROUND_TRUNCATE = 4;
+  FEED_REQUEST_CONTEXT_PULL_TO_REFRESH = 5;
+  FEED_REQUEST_CONTEXT_MANUAL_REFRESH = 6;
+  FEED_REQUEST_CONTEXT_NAVIGATE = 7;
+  FEED_REQUEST_CONTEXT_VIEWPORT_AWARE_REFRESH = 8;
+  FEED_REQUEST_CONTEXT_POLLING = 9;
+  FEED_REQUEST_CONTEXT_BACKGROUND_FETCH = 10;
+  FEED_REQUEST_CONTEXT_GAP = 11;
+  FEED_REQUEST_CONTEXT_SIGNUP = 12;
+  FEED_REQUEST_CONTEXT_TWEET_SELF_THREAD = 13;
+  FEED_REQUEST_CONTEXT_AUTO = 14;
+}
+
+enum FeedCursorDirection {
+  FEED_CURSOR_DIRECTION_UNKNOWN = 0;
+  FEED_CURSOR_DIRECTION_INITIAL = 1;
+  FEED_CURSOR_DIRECTION_TOP = 2;
+  FEED_CURSOR_DIRECTION_BOTTOM = 3;
+  FEED_CURSOR_DIRECTION_GAP = 4;
 }
 
 message ClientContext {
@@ -40,6 +75,23 @@ message ClientContext {
   string client_version = 20;
   string time_zone = 21;
   string device_network_type = 23;
+  DeviceOrientation device_orientation = 24;
+  optional double battery_level = 25;
+  optional bool is_charging = 26;
+  optional double brightness_level = 27;
+  optional bool video_muted = 28;
+  optional double volume_level = 29;
+  optional string audio_route = 30;
+  optional uint32 session_served_count = 31;
+  optional fixed64 curr_session_time = 32;
+  optional fixed64 curr_session_depth = 33;
+  optional fixed64 prev_session_gap = 34;
+}
+
+enum DeviceOrientation {
+  DEVICE_ORIENTATION_UNSPECIFIED = 0;
+  DEVICE_ORIENTATION_PORTRAIT = 1;
+  DEVICE_ORIENTATION_LANDSCAPE = 2;
 }
 
 message UserContext {
@@ -60,6 +112,42 @@ message UserContext {
   int32 user_following_count = 15;
   int32 user_blockers_count = 16;
   int32 user_muters_count = 17;
+  bool is_nsfw_user = 18;
+  bool is_nsfw_mode = 19;
+  bytes id_list_features_ipc = 20;
+  RecentSearchQueries recent_search_queries = 21;
+  optional int64 user_account_age_secs = 22;
+  FollowedUsers followed_users = 23;
+}
+
+message FollowedUsers {
+  repeated fixed64 user_ids = 1;
+  uint32 total = 2;
+}
+
+message EngagementCountRow {
+  int32 action = 1;
+  repeated uint32 counts = 2;
+}
+
+message EngagementCounts {
+  bool present = 1;
+  repeated uint32 window_secs = 2;
+  repeated EngagementCountRow rows = 3;
+  int64 updated_at_ms = 4;
+  int64 window_end_ms = 5;
+  repeated int32 collected_actions = 6;
+}
+
+message GenderAgeCountryTaxonomies {
+  uint32 layout_version = 1;
+  repeated fixed64 taxonomy_ids = 2;
+  repeated float values = 3;
+}
+
+message GenderAgeCountryPost {
+  uint32 layout_version = 1;
+  repeated float values = 2;
 }
 
 message ConversionHistoryContext {
@@ -74,6 +162,16 @@ message ConversionHistoryContext {
   repeated float per_candidate_features = 7;
 
   repeated int32 per_candidate_account_hashes = 8;
+}
+
+message RecentSearchQueries {
+  repeated RecentSearchQuery queries = 1;
+}
+
+message RecentSearchQuery {
+  string query = 1;
+  int64 timestamp_ms = 2;
+  bytes embedding_bf16 = 3;
 }
 
 message PredictNextActionsRequest {
@@ -110,6 +208,156 @@ message PredictNextActionsRequest {
   optional uint64 seedTweetId = 16;
 
   repeated uint32 requestedContinuousActionIndices = 17;
+
+  repeated ConvAssetIds conv_asset_ids = 18;
+
+  PageDecodeParams pageDecode = 19;
+
+  bool returnBackboneScores = 20;
+
+  map<string, string> experiment_overrides = 21;
+
+  bool returnLogitsList = 22;
+
+  repeated PurchaseValueBaseline purchase_value_baselines = 23;
+  EngagementCounts user_ads_engagement_counts = 24;
+
+  FeedRequestContext feed_request_context = 25;
+  FeedCursorDirection feed_cursor_direction = 26;
+
+  bool hydrate_history_url_embeddings = 27;
+
+  ScoreCacheInfo score_cache = 28;
+
+  VmRankSpec vmRank = 29;
+  bool getScoreCacheLogits = 30;
+
+  RawHistoryInfo raw_history = 31;
+
+  optional int64 request_timestamp_ms = 32;
+
+  ReplyRankingContext reply_ranking_context = 33;
+
+  bool returnTeacherembExport = 34;
+
+  GenderAgeCountryTaxonomies gender_age_country = 35;
+
+  bytes organic_stream = 36;
+
+  EngagementCounts viewer_surface_engagement_counts = 37;
+}
+
+message ReplyRankingContext {
+  uint64 focal_post_id = 1;
+  uint64 focal_author_id = 2;
+  repeated int32 focal_semantic_ids = 3;
+  int64 focal_fav_count = 4;
+  int64 focal_reply_count = 5;
+  int64 focal_view_count = 6;
+  int64 focal_author_follower_count = 7;
+  LanguageCode focal_language_code = 8;
+}
+
+message ScoreCacheInfo {
+  enum Source {
+    SOURCE_UNSPECIFIED = 0;
+    SOURCE_RANKER = 1;
+    SOURCE_SCORE_CACHE = 2;
+  }
+  Source source = 1;
+  int64 scoring_request_id = 2;
+  uint32 rows_cached = 3;
+  uint32 rows_reused = 4;
+}
+
+message PurchaseValueBaseline {
+  int64 impression_id = 1;
+  int64 advertiser_account_id = 2;
+  double mean_value_usd_28d = 3;
+  double mean_value_usd_28d_vt = 4;
+  double mean_content_view_usd_28d = 5;
+  double mean_add_to_cart_usd_28d = 6;
+  double mean_content_view_usd_28d_vt = 7;
+  double mean_add_to_cart_usd_28d_vt = 8;
+  double mean_app_purchase_usd_28d = 9;
+  double mean_app_add_to_cart_usd_28d = 10;
+  double mean_app_level_achieved_usd_28d = 11;
+  double mean_app_tutorial_complete_usd_28d = 12;
+  double mean_app_sign_up_usd_28d = 13;
+}
+
+message PageDecodeParams {
+  uint32 poolN = 1;
+
+  uint32 steps = 2;
+
+  float temperature = 3;
+
+  RankingScoreWeights rankingScoreWeights = 4;
+
+  optional float diversityWeight = 5;
+
+  optional uint32 rewardHead = 6;
+
+  optional float eta = 7;
+  optional float nuAuthor = 8;
+  optional float nuSid = 9;
+  optional float priorTau = 10;
+  optional float notDwelledPowerExponent = 11;
+  optional float notDwelledPowerOffset = 12;
+  optional float notDwelledLinearWeight = 17;
+  optional float engageBias = 13;
+  optional float multiplicative = 14;
+  optional float expectedWatchWeight = 15;
+  optional float expectedWatchCapSecs = 16;
+}
+
+message RankingScoreWeights {
+  float favoriteWeight = 1;
+  float replyWeight = 2;
+  float retweetWeight = 3;
+  float clickWeight = 4;
+  float profileClickWeight = 5;
+  float vqvWeight = 6;
+  float shareWeight = 7;
+  float quoteWeight = 8;
+  float contDwellTimeWeight = 9;
+  float notInterestedWeight = 10;
+  float reportWeight = 11;
+  float notDwelledWeight = 12;
+  float minVideoDurationMs = 13;
+  float shareViaDmWeight = 14;
+  float shareViaCopyLinkWeight = 15;
+  float completionWeight = 16;
+}
+
+message PageDecodeResult {
+  repeated uint32 pickedIndices = 1;
+
+  repeated float pickedProbs = 2;
+
+  repeated float pickedScores = 3;
+}
+
+message VmRankSpec {
+  string vmRankerHost = 1;
+  float eta = 2;
+  float priorTau = 3;
+  uint32 cacheTopK = 4;
+  bytes cachedCriticBlob = 5;
+  bytes cachedRankRequest = 6;
+}
+
+message VmRankResult {
+  bytes rankResponse = 1;
+  string error = 2;
+  bytes criticCacheBlob = 3;
+}
+
+message ConvAssetIds {
+  repeated int64 impressed_time_ms = 1;
+  repeated int64 author_id = 2;
+  repeated int64 asset_id = 3;
 }
 
 message PredictNextActionsResponse {
@@ -127,6 +375,7 @@ message ReloadModelRequest {
   bool do_reload = 1;
   repeated string copy_urls = 2;
   string target_prefix = 3;
+  bool peer_progressive = 4;
 }
 
 message ReloadModelResponse {
@@ -134,6 +383,7 @@ message ReloadModelResponse {
   double current_checkpoint_timestamp = 2;
   string serving_prefix = 3;
   bool peer_ready = 4;
+  string staging_prefix = 5;
 }
 
 message RetrieveTopKCandidatesRequest {
@@ -160,10 +410,80 @@ message RetrieveTopKCandidatesRequest {
   repeated float search_query_embedding = 11;
 
   UserContext user_context = 12;
+
+  uint32 num_cold_start_to_retrieve = 13;
+
+  repeated uint64 seed_post_ids = 14;
+
+  repeated ExcludedPostsBloomFilter excluded_posts_bloom_filters = 15;
+
+  repeated uint64 excluded_post_ids = 16;
+
+  map<string, float> value_model_weights = 17;
+
+  repeated uint64 include_author_ids = 18;
+
+  repeated uint64 exclude_author_ids = 19;
+
+  map<string, uint32> dataset_top_k = 20;
+}
+
+message ExcludedPostsBloomFilter {
+  repeated fixed64 bit_array = 1;
+  int32 size_cap = 2;
+  double false_positive_rate = 3;
 }
 
 message RetrieveTopKCandidatesResponse {
   repeated ScoredCandidates topKCandidates = 1;
+}
+
+message ScorePostsRequest {
+  uint64 user_id = 1;
+  bytes columnar_sequence = 2;
+  ClientContext client_context = 3;
+  UserContext user_context = 4;
+  repeated uint64 post_ids = 5;
+
+  repeated uint32 requested_actions = 6;
+  repeated uint32 post_action_masks = 7;
+}
+
+message ScorePostsResponse {
+  PostActionScores scores = 1;
+}
+
+message RetrieveTopKUsersRequest {
+  repeated TweetInfo posts = 1;
+  uint32 top_k = 2;
+  uint32 max_user_age_seconds = 4;
+}
+
+message ScoredUser {
+  uint64 user_id = 1;
+  float score = 2;
+  uint32 embedding_age_seconds = 3;
+}
+
+message ScoredUsers {
+  uint64 post_id = 1;
+  repeated ScoredUser users = 2;
+}
+
+message RetrieveTopKUsersResponse {
+  repeated ScoredUsers results = 1;
+}
+
+message PostActionScores {
+  repeated uint32 action_indices = 1;
+
+  uint32 num_posts = 2;
+
+  bytes probabilities_bf16 = 3;
+
+  bytes found = 4;
+
+  repeated uint32 post_action_masks = 5;
 }
 
 message DeviceFeature {
@@ -183,6 +503,8 @@ message CandidateSet {
   repeated float searchQueryEmbedding = 4;
 
   DeviceFeature deviceFeature = 5;
+
+  optional int64 requestTimestampMs = 6;
 }
 
 message CandidateDistributionSet {
@@ -192,12 +514,48 @@ message CandidateDistributionSet {
   string checkpointPath = 3;
 
   string intermediateTensorsPath = 4;
+
+  PageDecodeResult pageDecodeResult = 5;
+
+  VmRankResult vmRankResult = 6;
 }
 
 message ScoredCandidates {
   uint64 userId = 1;
 
   repeated ScoredCandidate candidates = 2;
+}
+
+enum RetrievalDatasetType {
+  RETRIEVAL_DATASET_TYPE_PAD = 0;
+  RETRIEVAL_DATASET_TYPE_HOME = 1;
+  RETRIEVAL_DATASET_TYPE_IMMERSIVE_2_DAY = 2;
+  RETRIEVAL_DATASET_TYPE_RELEVANT_ADS = 3;
+  RETRIEVAL_DATASET_TYPE_CAROUSEL_ADS = 4;
+  RETRIEVAL_DATASET_TYPE_EVERGREEN = 5;
+  RETRIEVAL_DATASET_TYPE_IMMERSIVE_NSFW = 6;
+  RETRIEVAL_DATASET_TYPE_ACTIVE_ADS = 7;
+  RETRIEVAL_DATASET_TYPE_IMMERSIVE_4_DAY = 8;
+  RETRIEVAL_DATASET_TYPE_IMAGINE = 9;
+  RETRIEVAL_DATASET_TYPE_TAIL = 10;
+  RETRIEVAL_DATASET_TYPE_DPA_PRODUCTS = 11;
+  RETRIEVAL_DATASET_TYPE_TRENDING = 12;
+  RETRIEVAL_DATASET_TYPE_HOME_COLD = 13;
+  RETRIEVAL_DATASET_TYPE_HOME_HOT = 14;
+  RETRIEVAL_DATASET_TYPE_ZERO_FAV = 16;
+  reserved 17, 18;
+  RETRIEVAL_DATASET_TYPE_IMMERSIVE_32FAV_VIDEO_14_TO_30_DAY = 19;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_SELF_1DAY = 20;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_SELF_2DAY = 21;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_SELF_7DAY = 22;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_DETECTED_1DAY = 23;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_DETECTED_2DAY = 24;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_DETECTED_7DAY = 25;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_MODEL_1DAY = 26;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_MODEL_2DAY = 27;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_MODEL_7DAY = 28;
+  RETRIEVAL_DATASET_TYPE_AI_VIDEO_MODEL_14DAY = 29;
+  RETRIEVAL_DATASET_TYPE_POPULAR_VIDEO_2DAY = 30;
 }
 
 message ScoredCandidate {
@@ -224,6 +582,23 @@ message NextActionDistribution {
   repeated float continuousActionsValues = 6;
 
   map<uint32, float> indexToContinuousValues = 7;
+
+  RewardOutputs rewardOutputs = 8;
+
+  SlateContext slateContext = 9;
+
+  repeated float backboneTopLogProbs = 10;
+  repeated float backboneContinuousValues = 11;
+
+  repeated float requestedActionLogits = 12;
+
+  bytes teacherembExport = 13;
+}
+
+message RewardOutputs {
+  repeated float values = 1;
+
+  repeated float policyLogits = 2;
 }
 
 enum ActionName {
@@ -271,7 +646,7 @@ enum ActionName {
   CLIENT_TWEET_TRANSLATE_CLICK = 41;
   CLIENT_TWEET_NOT_RELEVANT = 42;
   CLIENT_TWEET_UNDO_NOT_RELEVANT = 43;
-  CLIENT_CARD_CLICK = 44;
+  SERVER_TWEET_POST_VIDEO = 44;
   CLIENT_TWEET_SHOW_MORE_EXPAND = 45;
   CLIENT_TWEET_CLICK_GROK_ANALYZE = 46;
   CLIENT_TWEET_VIDEO_OPEN = 47;
@@ -311,7 +686,7 @@ enum ActionName {
   CLIENT_TWEET_VIDEO_MRC_VIEW = 81;
   CLIENT_TWEET_VIDEO_VIEW = 82;
   CLIENT_TWEET_VIDEO_VIEW_THRESHOLD = 83;
-  PLACE_HOLDER_84 = 84;
+  CLIENT_TWEET_VIDEO_6SEC_VIEW = 84;
   CLIENT_TWEET_VIDEO_WATCH_TIME = 85;
   CLIENT_EXTERNAL_LINK_SESSION_LESS_THAN_3_SEC = 86;
   CLIENT_EXTERNAL_LINK_SESSION_LESS_THAN_5_SEC = 87;
@@ -332,6 +707,18 @@ enum ActionName {
   BRAND_ENGAGEMENT = 102;
   CLIENT_TWEET_DETAIL_DWELL = 103;
   CLIENT_TWEET_SEARCH_QUERY_REFORMULATED = 104;
+  CLIENT_TWEET_RELEVANT_TO_SEARCH = 105;
+  CLIENT_TWEET_NOT_RELEVANT_TO_SEARCH = 106;
+  CLIENT_TWEET_LIVE_STREAM_REPLY = 107;
+  LLM_JUDGE_RELEVANT_TO_SEARCH = 108;
+  LLM_JUDGE_NOT_RELEVANT_TO_SEARCH = 109;
+  CLIENT_NOTIFICATION_SETTING_OPT_OUT = 110;
+  CLIENT_TWEET_VIDEO_SESSION = 111;
+  ADS_OPEN_LINK_LATE_WINDOW = 112;
+  ADS_LONG_DWELL_LATE_WINDOW = 113;
+  DISTILLED_FEEDBACK_RELEVANT_TO_SEARCH = 114;
+  CLIENT_TWEET_SWIPE_TO_PROFILE = 115;
+  CLIENT_TWEET_DISPLAY_SESSION = 116;
 
   ADS_WEB_CONVERSION = 128;
   ADS_VIDEO_VIEW = 129;
@@ -366,80 +753,104 @@ enum ActionName {
   CLIENT_EXTERNAL_LINK_SESSION_MORE_THAN_15_SEC = 158;
   CLIENT_EXTERNAL_LINK_SESSION_MORE_THAN_20_SEC = 159;
   CLIENT_EXTERNAL_LINK_SESSION_MORE_THAN_25_SEC = 160;
-  CLIENT_TWEET_RELEVANT_TO_SEARCH = 161;
-  CLIENT_TWEET_NOT_RELEVANT_TO_SEARCH = 162;
+  CLIENT_TWEET_RELEVANT_TO_SEARCH_DEPRECATED = 161;
+  CLIENT_TWEET_NOT_RELEVANT_TO_SEARCH_DEPRECATED = 162;
   CLIENT_TWEET_REPLY_DOWNVOTE = 163;
   ADS_LONG_DWELL_10_SEC_AND_ATTRIBUTED_CONVERSION = 164;
   ADS_LONG_DWELL_15_SEC_AND_ATTRIBUTED_CONVERSION = 165;
   ADS_LONG_SITE_DWELL_CONVERSION = 166;
-  PLACE_HOLDER_167 = 167;
-  PLACE_HOLDER_168 = 168;
-  PLACE_HOLDER_169 = 169;
-  PLACE_HOLDER_170 = 170;
+  P_OPEN_LINK_P10 = 167;
+  P_OPEN_LINK_P25 = 168;
+  P_OPEN_LINK_P50 = 169;
+  P_OPEN_LINK_P75 = 170;
+  ADS_ATTRIBUTED_MACT_PURCHASE = 171;
+  ADS_ATTRIBUTED_MACT_ADD_TO_CART = 172;
+  ADS_ATTRIBUTED_MACT_LEVEL_ACHIEVED = 173;
+  ADS_ATTRIBUTED_MACT_TUTORIAL_COMPLETE = 174;
+  ADS_ATTRIBUTED_MACT_SIGN_UP = 175;
+  ADS_ATTRIBUTED_MACT_CUSTOM = 176;
+  ADS_ATTRIBUTED_MACT_VIEW_PURCHASE = 177;
+  ADS_ATTRIBUTED_MACT_VIEW_ADD_TO_CART = 178;
+  ADS_ATTRIBUTED_MACT_VIEW_LEVEL_ACHIEVED = 179;
+  ADS_ATTRIBUTED_MACT_VIEW_TUTORIAL_COMPLETE = 180;
+  ADS_ATTRIBUTED_MACT_VIEW_SIGN_UP = 181;
+  ADS_ATTRIBUTED_MACT_VIEW_CUSTOM = 182;
+  ADS_PURCHASE_CONVERSION_VIEW_THROUGH = 183;
+  ADS_ADD_TO_CART_CONVERSION_VIEW_THROUGH = 184;
+  ADS_CHECKOUT_INITIATED_CONVERSION_VIEW_THROUGH = 185;
+  ADS_SIGN_UP_CONVERSION_VIEW_THROUGH = 186;
+  ADS_SITE_VISIT_CONVERSION_VIEW_THROUGH = 187;
+  ADS_SESSION_CONVERSION_VIEW_THROUGH = 188;
+  ADS_LANDING_PAGE_VIEW_CONVERSION_VIEW_THROUGH = 189;
+  ADS_UPPER_FUNNEL_CONVERSION_VIEW_THROUGH = 190;
+  ADS_PIXEL_FIRE = 191;
+  ADS_LONG_DWELL_AND_PIXEL_FIRE = 192;
+  P_LONG_DWELL_AND_PIXEL_FIRE = 193;
+  ADS_ATTRIBUTED_MACT_MMP_CLICK_INSTALL = 194;
+  ADS_ATTRIBUTED_MACT_MMP_VIEW_INSTALL = 195;
+  ADS_LEADGEN_CONVERSION = 196;
   ADS_PURCHASE_CONVERSION = 200;
   ADS_MID_FUNNEL_CONVERSION = 201;
   ADS_ADD_TO_CART_CONVERSION = 202;
   ADS_UPPER_FUNNEL_CONVERSION = 203;
-  ADS_RAW_ENGAGEMENT_TYPE_DISPLAYED = 204;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_CONTENT_MRC_VIEW = 205;
-  ADS_RAW_ENGAGEMENT_TYPE_CAROUSEL_SWIPE_NEXT = 206;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_CONTENT_VIEW_V2 = 207;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_CONTENT_6SEC_VIEW = 208;
-  ADS_RAW_ENGAGEMENT_TYPE_CARD_URL_CLICK = 209;
-  ADS_RAW_ENGAGEMENT_TYPE_CAROUSEL_SWIPE_PREVIOUS = 210;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_CONTENT_SHORT_FORM_COMPLETE = 211;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_AD_PLAYBACK_START = 212;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_AD_MRC_VIEW = 213;
-  ADS_RAW_ENGAGEMENT_TYPE_DISMISS_WITHOUT_REASON = 214;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_AD_VIEW = 215;
-  ADS_RAW_ENGAGEMENT_TYPE_CLOSE_WEBVIEW = 216;
-  ADS_RAW_ENGAGEMENT_TYPE_CARD_APP_INSTALL_ATTEMPT = 217;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_AD_6SEC_VIEW = 218;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_AD_SHORT_FORM_COMPLETE = 219;
-  ADS_RAW_ENGAGEMENT_TYPE_DWELL_SHORT = 220;
-  ADS_RAW_ENGAGEMENT_TYPE_DWELL_MEDIUM = 221;
-  ADS_RAW_ENGAGEMENT_TYPE_DWELL_LONG = 222;
-  ADS_RAW_ENGAGEMENT_TYPE_BLOCK = 223;
-  ADS_RAW_ENGAGEMENT_TYPE_CARD_CLICK = 224;
-  ADS_RAW_ENGAGEMENT_TYPE_CARD_OPEN_APP = 225;
-  ADS_RAW_ENGAGEMENT_TYPE_DETAIL = 226;
-  ADS_RAW_ENGAGEMENT_TYPE_EMBEDDED_MEDIA = 227;
-  ADS_RAW_ENGAGEMENT_TYPE_FAV = 228;
-  ADS_RAW_ENGAGEMENT_TYPE_FOLLOW = 229;
-  ADS_RAW_ENGAGEMENT_TYPE_HASHTAG = 230;
-  ADS_RAW_ENGAGEMENT_TYPE_MUTE = 231;
-  ADS_RAW_ENGAGEMENT_TYPE_POLL_CARD_VOTE = 232;
-  ADS_RAW_ENGAGEMENT_TYPE_PROFILE_PIC = 233;
-  ADS_RAW_ENGAGEMENT_TYPE_REPLY = 234;
-  ADS_RAW_ENGAGEMENT_TYPE_REPORT = 235;
-  ADS_RAW_ENGAGEMENT_TYPE_RETWEET = 236;
-  ADS_RAW_ENGAGEMENT_TYPE_SCREEN_NAME = 237;
-  ADS_RAW_ENGAGEMENT_TYPE_SCROLL_WEBVIEW = 238;
-  ADS_RAW_ENGAGEMENT_TYPE_SEND = 239;
-  ADS_RAW_ENGAGEMENT_TYPE_SPOTLIGHT_CLICK = 240;
-  ADS_RAW_ENGAGEMENT_TYPE_SPOTLIGHT_VIEW = 241;
-  ADS_RAW_ENGAGEMENT_TYPE_UNBLOCK = 242;
-  ADS_RAW_ENGAGEMENT_TYPE_UNFAV = 243;
-  ADS_RAW_ENGAGEMENT_TYPE_UNFOLLOW = 244;
-  ADS_RAW_ENGAGEMENT_TYPE_UNIFIED_CARD = 245;
-  ADS_RAW_ENGAGEMENT_TYPE_URL = 246;
-  ADS_RAW_ENGAGEMENT_TYPE_USER_NAME = 247;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_AD_CTA_URL_CLICK = 248;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_AD_CTA_WATCH_CLICK = 249;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_CONTENT_PLAY_FROM_TAP_V2 = 250;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_CTA_URL_CLICK = 251;
-  ADS_RAW_ENGAGEMENT_TYPE_VIDEO_CTA_WATCH_CLICK = 252;
-  PLACE_HOLDER_253 = 253;
-  PLACE_HOLDER_254 = 254;
+  ADS_ATTRIBUTED_KEY_CLICK_CONVERSION_DELAYED = 204;
+  ADS_ATTRIBUTED_CLICK_CONVERSION_DELAYED = 205;
+  ADS_PURCHASE_CONVERSION_DELAYED = 206;
+  ADS_MID_FUNNEL_CONVERSION_DELAYED = 207;
+  ADS_ADD_TO_CART_CONVERSION_DELAYED = 208;
+  ADS_UPPER_FUNNEL_CONVERSION_DELAYED = 209;
+  ADS_WEB_CONVERSION_DELAYED = 210;
+  ADS_SEARCH_CONVERSION_DELAYED = 211;
+  ADS_SIGN_UP_CONVERSION_DELAYED = 212;
+  ADS_CHECKOUT_INITIATED_CONVERSION_DELAYED = 213;
+  reserved 214 to 233;
+  ADS_ATTRIBUTED_KEY_VIEW_CONVERSION_DELAYED = 234;
+  ADS_ATTRIBUTED_VIEW_CONVERSION_DELAYED = 235;
+  ADS_PURCHASE_CONVERSION_VIEW_THROUGH_DELAYED = 236;
+  ADS_ADD_TO_CART_CONVERSION_VIEW_THROUGH_DELAYED = 237;
+  ADS_CHECKOUT_INITIATED_CONVERSION_VIEW_THROUGH_DELAYED = 238;
+  ADS_SIGN_UP_CONVERSION_VIEW_THROUGH_DELAYED = 239;
+  reserved 240 to 252;
+  P_OPEN_LINK_P90 = 253;
+  ADS_MMP_CLICK = 254;
   PLACE_HOLDER_255 = 255;
 }
 
 enum ContinuousActionName {
-  INVALID_CONTINUOUS_ACTION_NAME = 0;
+  HOME_PROFILE_VISIT_SECS = 0;
   DWELL_TIME = 1;
   CLICK_DWELL_TIME = 2;
-  ACTIVE_SECS_5M_RESIDUAL_NORM = 3;
+  HOME_VIDEO_CONTINUATION_SECS = 3;
   BRIDGE_PROBABILITY = 4;
+  ADS_WEB_CT_PURCHASE_VALUE = 5;
+  ADS_VIDEO_WATCH_TIME_SECS = 6;
+  ADS_VIDEO_LENGTH_SECS = 7;
+}
+
+enum AdsContinuousActionName {
+  ADS_SLOT_DWELL_TIME_SECS = 0;
+  ADS_SLOT_CLICK_DWELL_TIME_SECS = 2;
+  ADS_SLOT_HISTORY_WEB_CONV_VALUE_RATIO = 3;
+  ADS_SLOT_PURCHASE_VALUE = 5;
+  ADS_SLOT_VIDEO_WATCH_TIME_SECS = 6;
+  ADS_SLOT_VIDEO_LENGTH_SECS = 7;
+}
+
+enum AppConversionLabelEvent {
+  APP_CONVERSION_LABEL_EVENT_INSTALL = 0;
+  APP_CONVERSION_LABEL_EVENT_PURCHASE = 1;
+  APP_CONVERSION_LABEL_EVENT_ADD_TO_CART = 2;
+  APP_CONVERSION_LABEL_EVENT_LEVEL_ACHIEVED = 3;
+  APP_CONVERSION_LABEL_EVENT_TUTORIAL_COMPLETE = 4;
+  APP_CONVERSION_LABEL_EVENT_SIGN_UP = 5;
+  APP_CONVERSION_LABEL_EVENT_CUSTOM = 6;
+}
+
+enum AppConversionLabelAdvancedMatchType {
+  APP_CONVERSION_LABEL_ADVANCED_MATCH_TYPE_NO_APP_CONVERSION = 0;
+  APP_CONVERSION_LABEL_ADVANCED_MATCH_TYPE_UNSPECIFIED = 1;
+  APP_CONVERSION_LABEL_ADVANCED_MATCH_TYPE_ID_MATCHING = 2;
+  APP_CONVERSION_LABEL_ADVANCED_MATCH_TYPE_PROBABILISTIC = 3;
 }
 
 enum ActionGroup {
@@ -939,6 +1350,11 @@ enum ProductSurface {
   PRODUCT_SURFACE_COMMUNITIES_TIMELINE = 13;
   PRODUCT_SURFACE_EXPLORE_PAGE = 14;
   PRODUCT_SURFACE_HOME_TIMELINE_RANKED_FOLLOWING = 15;
+  PRODUCT_SURFACE_TREND_PAGE = 16;
+  PRODUCT_SURFACE_EXPLORE_SPOTLIGHT = 17;
+  PRODUCT_SURFACE_PLACE_HOLDER_18 = 18;
+  PRODUCT_SURFACE_PLACE_HOLDER_19 = 19;
+  PRODUCT_SURFACE_PLACE_HOLDER_20 = 20;
 }
 
 enum Page {
@@ -1100,6 +1516,7 @@ message AuthorInfo {
   bool isFollowedByUser = 2;
   optional uint64 followers = 3;
   optional bool isFollowingUser = 4;
+  optional uint64 accountAgeSecs = 5;
 }
 
 message TweetBoolFeatures {
@@ -1145,6 +1562,11 @@ message UserActionMeta {
   int64 predictionId = 26;
   uint64 safetyLabelMask = 27;
   optional uint32 percent_screen_height_100k = 28;
+  optional uint64 fair_view_time_ms = 29;
+  optional bool is_broadcast = 30;
+  optional uint64 kafka_timestamp_ms = 31;
+  optional uint64 playback_progress_bar_watch_time_ms = 32;
+  optional uint64 real_watch_time_ms = 33;
 }
 
 message TweetInfo {
@@ -1185,6 +1607,87 @@ message TweetInfo {
   uint64 bookmarkCount = 34;
 
   ScoreInfo scoreInfo = 35;
+  ContentFeatures contentFeatures = 36;
+  ContentFeatures quotedContentFeatures = 37;
+  SearchLexicalMatch searchLexicalMatch = 38;
+  PostEngagerFeatures postEngagers = 39;
+  uint64 notInterestedCount = 40;
+  uint64 notificationSentCount = 41;
+  uint64 notificationOpenCount = 42;
+  uint64 notificationClickCount = 43;
+  uint64 notificationDismissCount = 44;
+  uint64 notificationSeeLessOftenCount = 45;
+  SearchAuthorMatch searchAuthorMatch = 46;
+  bool hasVideo = 47;
+  bool hasImage = 48;
+  EngagementCounts authorEngagementCounts = 49;
+  uint64 video_playback_start_count = 50;
+  uint64 video_playback_50_count = 51;
+  uint64 video_playback_95_count = 52;
+  uint64 video_playback_complete_count = 53;
+  uint64 video_quality_view_count_on_immersive_surface = 54;
+  uint64 video_playback_start_count_on_immersive_surface = 55;
+  uint64 video_playback_50_count_on_immersive_surface = 56;
+  uint64 video_playback_95_count_on_immersive_surface = 57;
+  uint64 video_playback_complete_count_on_immersive_surface = 58;
+  uint64 linger_lt10s_count = 59;
+  uint64 linger_10_30s_count = 60;
+  uint64 linger_30_60s_count = 61;
+  uint64 linger_60_120s_count = 62;
+  uint64 linger_2_5min_count = 63;
+  uint64 linger_5min_plus_count = 64;
+  uint64 linger_lt3s_count_on_immersive_surface = 65;
+  uint64 linger_3_10s_count_on_immersive_surface = 66;
+  uint64 linger_10_30s_count_on_immersive_surface = 67;
+  uint64 linger_30_60s_count_on_immersive_surface = 68;
+  uint64 linger_60_120s_count_on_immersive_surface = 69;
+  uint64 linger_2_5min_count_on_immersive_surface = 70;
+  uint64 linger_5min_plus_count_on_immersive_surface = 71;
+  uint64 view_count_on_immersive_surface = 72;
+  uint64 video_quality_view_count = 73;
+  uint64 share_count = 74;
+  uint64 report_count = 75;
+  uint64 click_count = 76;
+  uint64 view_count_on_home = 77;
+  ReplyCandidateFeatures reply_candidate_features = 78;
+}
+
+message ReplyCandidateFeatures {
+  optional int64 negfb_report_count = 1;
+  optional int64 negfb_block_count = 2;
+  optional int64 negfb_mute_count = 3;
+  optional int32 section = 4;
+  optional int64 grox_score_x100 = 5;
+  optional int32 author_verified = 6;
+  optional bool fav_by_root_author = 7;
+  optional bool focal_author_follows_author = 8;
+}
+
+message SearchLexicalMatch {
+  float matchedWordFraction = 1;
+  bool exactPhrase = 2;
+}
+
+message SearchAuthorMatch {
+  bool authorHandleExact = 1;
+  float authorNameOverlap = 2;
+}
+
+message PostEngagerFeatures {
+  repeated uint64 userIds = 1;
+  repeated uint32 actionBits = 2;
+  repeated uint32 ageSecs = 3;
+  uint32 numPositive = 4;
+}
+
+message ContentFeatures {
+  bool hasVideo = 1;
+  uint32 maxVideoDurationMs = 2;
+  bool hasPhoto = 3;
+  uint32 mediaCount = 4;
+  uint32 weightedTextLen = 5;
+  uint32 newlineCount = 6;
+  bool hasUrl = 7;
 }
 
 message ScoreInfo {
@@ -1192,6 +1695,14 @@ message ScoreInfo {
   optional double weightedScore = 2;
   optional double finalScore = 3;
   SlateContext slateContext = 4;
+  optional double rewardRerankSlotProb = 5;
+  optional uint32 rerankerHeadTag = 6;
+  optional double pageDecodeSlotProb = 7;
+  repeated uint32 predictionHeads = 8;
+  repeated float predictionValues = 9;
+  optional bool pageDecoded = 10;
+  repeated uint32 continuousHeads = 11;
+  repeated float continuousValues = 12;
 }
 
 message SlateContext {
@@ -1200,6 +1711,18 @@ message SlateContext {
   optional uint32 poolRankGap = 3;
   double fatigue = 4;
   double preDiversityScore = 5;
+  bool sidKnown = 6;
+  uint32 sidK1 = 7;
+  uint32 sidK2 = 8;
+  uint32 sidK3 = 9;
+  optional uint32 sidGap1 = 10;
+  optional uint32 sidGap2 = 11;
+  optional uint32 sidGap3 = 12;
+  optional uint32 reconCosMilli = 13;
+  optional uint32 reconCountAbove = 14;
+  optional uint32 reconGapAbove = 15;
+  optional uint32 exactK = 16;
+  optional uint32 exactGap = 17;
 }
 
 message ActionInfo {
@@ -1257,6 +1780,8 @@ message UserActionSequence {
   AdUserInfo adUserInfo = 7;
 
   repeated Mask masks = 8;
+
+  optional uint32 rerankerHeadTag = 9;
 }
 
 message UserActionList {
@@ -1312,6 +1837,46 @@ message AdActionInfo {
   map<string, bool> booleanFeatures = 14;
 }
 
+enum MediaContentType {
+  MEDIA_CONTENT_TYPE_NONE = 0;
+  MEDIA_CONTENT_TYPE_IMAGE = 1;
+  MEDIA_CONTENT_TYPE_VIDEO = 2;
+  MEDIA_CONTENT_TYPE_OTHER = 3;
+  MEDIA_CONTENT_TYPE_UNKNOWN = 4;
+}
+
+enum UnifiedCardType {
+  UNIFIED_CARD_TYPE_UNSPECIFIED = 0;
+  IMAGE_WEBSITE = 1;
+  VIDEO_WEBSITE = 2;
+  IMAGE_APP = 3;
+  VIDEO_APP = 4;
+  IMAGE_AND_URLS = 5;
+  VIDEO_AND_URLS = 6;
+  IMAGE_CAROUSEL_WEBSITE = 7;
+  IMAGE_CAROUSEL_APP = 8;
+  VIDEO_CAROUSEL_WEBSITE = 9;
+  VIDEO_CAROUSEL_APP = 10;
+  VIDEO_PLAYABLE_APP = 11;
+  IMAGE = 12;
+  VIDEO = 13;
+  IMAGE_AND_BUTTON_WEBSITE = 14;
+  VIDEO_AND_BUTTON_WEBSITE = 15;
+  PRODUCT = 16;
+  SUMMARY_LARGE_IMAGE = 17;
+  IMAGE_MULTI_DEST_CAROUSEL_APP = 18;
+  VIDEO_MULTI_DEST_CAROUSEL_APP = 19;
+  IMAGE_MULTI_DEST_CAROUSEL_WEBSITE = 20;
+  VIDEO_MULTI_DEST_CAROUSEL_WEBSITE = 21;
+  MIXED_MEDIA_SINGLE_DEST_CAROUSEL_APP = 22;
+  MIXED_MEDIA_SINGLE_DEST_CAROUSEL_WEBSITE = 23;
+  MIXED_MEDIA_MULTI_DEST_CAROUSEL_APP = 24;
+  MIXED_MEDIA_MULTI_DEST_CAROUSEL_WEBSITE = 25;
+  MODEL_EXPLORER_WEBSITE = 26;
+  VIDEO_PLAYABLE_WEBSITE = 27;
+  IMAGE_COLLECTION_WEBSITE = 29;
+}
+
 message DpaProductInfo {
   int64 product_key = 1;
   bool is_hero = 2;
@@ -1320,6 +1885,7 @@ message DpaProductInfo {
   int32 gpc_l1_id = 5;
   int32 gpc_l2_id = 6;
   int32 gpc_l3_id = 7;
+  repeated int32 sid_codes = 8;
 }
 
 message AdInfo {
@@ -1343,12 +1909,63 @@ message AdInfo {
 
   int64 fundingInstrumentId = 16;
 
+  MediaContentType media_content_type = 17;
+  UnifiedCardType unified_card_type = 18;
+
   int64 product_set_id = 19;
   int64 line_item_daily_budget_local_micro = 20;
 
   repeated int64 product_keys = 21;
 
   DpaProductInfo dpa_product_info = 22;
+
+  EngagementCounts engagement_counts = 23;
+
+  EngagementCounts viewer_advertiser_engagement_counts = 24;
+
+  EngagementCounts viewer_advertiser_conversion_counts = 25;
+
+  repeated int64 post_video_media_ids = 26;
+
+  string url_domain = 27;
+
+  AdTargeting targeting = 28;
+
+  int64 ad_taxonomy_id = 29;
+
+  int64 advertiser_first_delivery_ms = 30;
+
+  EngagementCounts viewer_ad_engagement_counts = 31;
+
+  EngagementCounts campaign_engagement_counts = 32;
+
+  EngagementCounts line_item_engagement_counts = 33;
+
+  EngagementCounts viewer_advertiser_store_engagement_counts = 35;
+
+  EngagementCounts viewer_ad_store_engagement_counts = 36;
+
+  EngagementCounts advertiser_engagement_counts = 37;
+
+  optional float app_purchase_value_mean_usd = 38;
+
+  reserved 39;
+  reserved "gender_age_country_features";
+
+  GenderAgeCountryPost gender_age_country = 40;
+
+  repeated bytes dpa_product_sids = 41;
+
+  EngagementCounts ad_surface_engagement_counts = 42;
+
+  EngagementCounts viewer_taxonomy_engagement_counts = 43;
+}
+
+message AdTargeting {
+  repeated int64 interest_category_ids = 1;
+  repeated LanguageCode languages = 2;
+  optional Gender gender = 3;
+  repeated int32 os_types = 4;
 }
 
 message UserAdActionMeta {
@@ -1549,7 +2166,7 @@ enum UserActionAggregationType {
   DENSE_WITH_NOT_INTERESTED_IN = 7;
   DENSE_WITH_LIMITED_QUOTED_ACTION = 8;
   UPSAMPLED_ADS = 9 [deprecated = true];
-  DENSE_WITH_PROFILE_SHORT_DWELL = 10;
+  DENSE_WITH_PROFILE_LONG_DWELL = 10;
   NOTIFICATIONS = 11;
   DENSE_WITH_CONTEXT_FEATURES = 12;
   NOTIFICATIONS_MORE = 13;
@@ -1568,10 +2185,21 @@ enum UserActionAggregationType {
   IMMERSIVE = 26;
   ADS_CHAD_WITH_CONV_TYPES = 27;
   ADS_WITH_KV_AD_HISTORY = 28;
-  PLACEHOLDER_29 = 29;
-  PLACEHOLDER_30 = 30;
-  PLACEHOLDER_31 = 31;
-  PLACEHOLDER_32 = 32;
+  IMMERSIVE_LONG_DWELL = 29;
+  DENSE_WITH_LONG_DWELL_HOME_EXCURSION = 30;
+  IMMERSIVE_LONG_DWELL_CREATED_POSTS = 31;
+  DENSE_WITH_LONG_DWELL_FAIR_VIEW = 32;
+  DENSE_WITH_RECENT_IMPRESSIONS = 34;
+  IMMERSIVE_LONG_DWELL_GALLERY_3S = 36;
+  IMMERSIVE_RECENT_IMPRESSIONS = 37;
+  DENSE_WITH_LONG_DWELL_AUTHOR_PROFILE = 38;
+  IMMERSIVE_LONG_DWELL_HOME_POSITIVES = 39;
+  IMMERSIVE_LONG_DWELL_GALLERY_3S_VIEWER_AUTHOR = 40;
+  DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED = 41;
+  DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_RECENT_DWELL = 42;
+  IMMERSIVE_HOME_POSITIVES_PROFILE_VISIT = 44;
+  IMMERSIVE_HOME_POSITIVES_WATCH_TIME = 45;
+  reserved 33, 35;
 }
 
 message UserActionAggregationResponse {
@@ -1579,6 +2207,33 @@ message UserActionAggregationResponse {
   repeated UserActionSequence sequences = 2;
   repeated UserActionAggregationType aggregation_types = 3;
   repeated bytes columnar_sequences = 4;
+  repeated RawHistoryInfo raw_histories = 5;
+  repeated ViewedPosts viewed_posts = 6;
+  repeated bytes organic_streams = 7;
+}
+
+message ViewedPosts {
+  repeated fixed64 post_ids = 1;
+}
+
+message RawHistoryInfo {
+  uint32 length = 1;
+  optional uint64 first_engagement_time_ms = 2;
+  optional uint64 last_engagement_time_ms = 3;
+  optional uint64 first_added_time_ms = 4;
+  optional uint64 last_added_time_ms = 5;
+  optional HistorySourceInfo chad_ad_history = 6;
+  optional HistorySourceInfo web_conversions = 7;
+  optional uint64 first_kafka_timestamp_ms = 8;
+  optional uint64 last_kafka_timestamp_ms = 9;
+}
+
+message HistorySourceInfo {
+  uint32 length = 1;
+  optional uint64 first_event_ms = 2;
+  optional uint64 last_event_ms = 3;
+  optional uint64 first_kafka_timestamp_ms = 4;
+  optional uint64 last_kafka_timestamp_ms = 5;
 }
 
 service UserActionAggregationService {
@@ -1603,17 +2258,6 @@ enum ResponseFormat {
   RESPONSE_FORMAT_ARROW = 2;
 }
 
-message FetchAggregatedUserActionRequest {
-  int64 user_id = 1;
-  uint32 window_time_ms = 2;
-  UserActionAggregationType aggregation_type = 3;
-  uint32 max_sequence_length = 4;
-  UserActionSequenceSourceDataType sourceDataType = 5;
-  ResponseFormat response_format = 6;
-  optional int64 request_id = 7;
-  optional uint64 seed_post_id = 8;
-}
-
 enum UaasModelType {
   UAAS_MODEL_TYPE_UNSPECIFIED = 0;
   UAAS_MODEL_TYPE_RANKING = 1;
@@ -1630,11 +2274,23 @@ enum UaasProductSurface {
   UAAS_PRODUCT_SURFACE_REPLY = 6;
 }
 
+message FetchAggregatedUserActionRequest {
+  int64 user_id = 1;
+  uint32 window_time_ms = 2;
+  UserActionAggregationType aggregation_type = 3;
+  uint32 max_sequence_length = 4;
+  UserActionSequenceSourceDataType sourceDataType = 5;
+  ResponseFormat response_format = 6;
+  optional int64 request_id = 7;
+  optional uint64 seed_post_id = 8;
+}
+
 message FetchAggregatedUserActionRequests {
   repeated FetchAggregatedUserActionRequest requests = 1;
   string client_id = 2;
   UaasModelType model_type = 3;
   UaasProductSurface product_surface = 4;
+  map<string, string> feature_switch_overrides = 5;
 }
 
 message ChunkMetadata {

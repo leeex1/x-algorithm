@@ -21,30 +21,60 @@ from typing import Any, Optional, Protocol, runtime_checkable
 from serde import serde
 from serde.json import from_dict, from_json, to_json
 
-from xrex import settings
 from xrex.utils.launch_env import CHECKPOINT_DIR, XAI_USER
 
 logger = logging.getLogger(__name__)
 rank_logger = logging.getLogger("rank")
+
+ORBAX_TMP_DIR_SUFFIX = ".orbax-checkpoint-tmp-"
 
 
 _ELAPSED_SAMPLES = "elapsed_samples"
 _ELAPSED_TOKENS = "elapsed_tokens"
 _CKPT_INDEX = "checkpoint_index"
 _CKPT_EXPIRY = "checkpoint_expiry"
+_STEP = "step"
 
 COMPLETED_FILENAME = "completed"
 METADATA_FILENAME = "metadata.json"
 
 MetadataFromCheckpoint = namedtuple(
-    "MetadataFromCheckpoint", [_ELAPSED_SAMPLES, _CKPT_INDEX, _ELAPSED_TOKENS]
+    "MetadataFromCheckpoint",
+    [_ELAPSED_SAMPLES, _CKPT_INDEX, _ELAPSED_TOKENS, _STEP],
 )
 
 
+O2_SCHEME = "o2://"
+
+
+def is_o2_path(path: Optional[str]) -> bool:
+    return bool(path) and str(path).startswith(O2_SCHEME)
+
+
+def split_checkpoint_dir(checkpoint_dir: str | None) -> tuple[Optional[str], Optional[str]]:
+    if checkpoint_dir is None:
+        return None, None
+    parts = [part.strip() for part in str(checkpoint_dir).split(",")]
+    urls = [part for part in parts if is_o2_path(part)]
+    if not urls:
+        return checkpoint_dir, None
+    paths = [part for part in parts if not is_o2_path(part)]
+    if len(urls) > 1 or len(paths) > 1 or any(not path or "://" in path for path in paths):
+        raise ValueError(
+            f"checkpoint_dir={checkpoint_dir!r}: expected a filesystem path, an o2:// URL, or "
+            "one of each separated by a comma"
+        )
+    return (paths[0] if paths else None), urls[0]
+
+
 def checkpoint_dir_or_default(checkpoint_dir: str | None):
-    if checkpoint_dir is not None:
-        return checkpoint_dir
-    return os.getenv("CHECKPOINT_DIR", CHECKPOINT_DIR)
+    path, url = split_checkpoint_dir(checkpoint_dir)
+    if path is not None:
+        return path
+    default = os.getenv("CHECKPOINT_DIR", CHECKPOINT_DIR)
+    if url is not None:
+        return os.path.join(default, "o2", url.removeprefix(O2_SCHEME).strip("/"))
+    return default
 
 
 def metadata_file_exists(checkpoint_path: Path):
@@ -56,7 +86,10 @@ def metadata_file_exists(checkpoint_path: Path):
 def read_checkpoint_metadata(metadata_path: Path) -> MetadataFromCheckpoint:
     record = json.loads(metadata_path.read_text())
     return MetadataFromCheckpoint(
-        record[_ELAPSED_SAMPLES], record[_CKPT_INDEX], record[_ELAPSED_TOKENS]
+        record[_ELAPSED_SAMPLES],
+        record[_CKPT_INDEX],
+        record[_ELAPSED_TOKENS],
+        record.get(_STEP),
     )
 
 
@@ -66,6 +99,7 @@ def write_checkpoint_metadata(
     checkpoint_index: int,
     checkpoint_expiry: str,
     elapsed_tokens: int | None,
+    step: int,
 ) -> None:
     with metadata_path.open("x") as f:
         json.dump(
@@ -74,6 +108,7 @@ def write_checkpoint_metadata(
                 _CKPT_INDEX: checkpoint_index,
                 _ELAPSED_TOKENS: elapsed_tokens,
                 _CKPT_EXPIRY: checkpoint_expiry,
+                _STEP: step,
             },
             f,
         )
@@ -92,7 +127,8 @@ def read_metadata_file(checkpoint_path: Path) -> MetadataFromCheckpoint | None:
         elapsed_samples = completion_path.read_text()
         checkpoint_index = None
         elapsed_tokens = None
-        return MetadataFromCheckpoint(elapsed_samples, checkpoint_index, elapsed_tokens)
+        step = None
+        return MetadataFromCheckpoint(elapsed_samples, checkpoint_index, elapsed_tokens, step)
     except Exception as e:
         logger.error(f"Unable to read checkpoint completion file: {str(e)}")
         return None
@@ -104,6 +140,7 @@ def write_metadata_file(
     checkpoint_index: int,
     checkpoint_expiry: str,
     elapsed_tokens: int | None,
+    step: int,
 ):
     write_checkpoint_metadata(
         checkpoint_path / METADATA_FILENAME,
@@ -111,6 +148,7 @@ def write_metadata_file(
         checkpoint_index,
         checkpoint_expiry,
         elapsed_tokens,
+        step,
     )
 
     with (checkpoint_path / COMPLETED_FILENAME).open("x") as f:
@@ -238,9 +276,38 @@ def guess_checkpoint_format(path):
         return "orbax"
     if (path / "ckpt-0" / "tensor00000_000").exists():
         return "pickle"
-    if any(path.glob("orbax-ckpt*")):
+    if any(ORBAX_TMP_DIR_SUFFIX not in p.name for p in path.glob("orbax-ckpt*")):
         return "orbax"
     raise ValueError(f"Could not determine format of checkpoint at {path}")
+
+
+def has_committed_payload(checkpoint_path: Path) -> bool:
+    if (checkpoint_path / "ckpt-0" / "tensor00000_000").exists():
+        return True
+    final_names = set()
+    tmp_names = []
+    for entry in checkpoint_path.glob("orbax-ckpt*"):
+        if ORBAX_TMP_DIR_SUFFIX in entry.name:
+            tmp_names.append(entry.name)
+        else:
+            final_names.add(entry.name)
+    if not final_names:
+        return False
+    return all(name.split(ORBAX_TMP_DIR_SUFFIX, 1)[0] in final_names for name in tmp_names)
+
+
+def _is_loadable_checkpoint(checkpoint_path: Path) -> bool:
+    if not (checkpoint_path / COMPLETED_FILENAME).exists():
+        return False
+    if has_committed_payload(checkpoint_path):
+        return True
+    logger.warning(
+        "Ignoring checkpoint at %s: it has a %r marker but its Orbax data was never"
+        " committed (crash between the marker write and the tmp-dir rename?)",
+        checkpoint_path,
+        COMPLETED_FILENAME,
+    )
+    return False
 
 
 class MetadataProvider(ABC):
@@ -253,8 +320,7 @@ class MetadataProvider(ABC):
     def get_run_info(self, checkpoint: CheckpointMeta) -> Run: ...
 
     @abstractmethod
-    def record_run(self, run: Run, config: Jsonable):
-        pass
+    def record_run(self, run: Run, config: Jsonable): ...
 
     @abstractmethod
     def record_checkpoint(
@@ -265,6 +331,7 @@ class MetadataProvider(ABC):
         checkpoint_index: int,
         checkpoint_ttl: int,
         elapsed_tokens: int,
+        step: int,
     ): ...
 
 
@@ -290,13 +357,13 @@ def _search_for_latest_path_manual(search_dir: Path):
     if not m1:
         return None
     if m2 := PATH2_RE.search(str(search_dir)):
-        if (search_dir / COMPLETED_FILENAME).exists():
+        if _is_loadable_checkpoint(search_dir):
             return m2["run_id"], search_dir, int(m1["samples"])
         return None
 
     candidates: list[tuple[int, str, Path]] = []
     for candidate, m2 in _matching_subdirs(search_dir, PATH2_RE):
-        if (candidate / COMPLETED_FILENAME).exists():
+        if _is_loadable_checkpoint(candidate):
             candidates.append((int(m1["samples"]), m2["run_id"], candidate))
 
     if candidates:
@@ -315,14 +382,14 @@ def _search_for_latest_path(search_dir: Path) -> Optional[tuple[str, Path, int]]
         path = (search_dir / "latest").resolve()
         m2 = PATH2_RE.match(path.name)
         m1 = PATH1_RE.match(path.parent.name)
-        if m1 and m2 and (path / COMPLETED_FILENAME).exists():
+        if m1 and m2 and _is_loadable_checkpoint(path):
             logger.info("Found via symlink %s", path)
             return m2["run_id"], path, int(m1["samples"])
 
     candidates: list[tuple[int, str, Path]] = []
     for path1, m1 in _matching_subdirs(search_dir, PATH1_RE):
         for candidate, m2 in _matching_subdirs(path1, PATH2_RE):
-            if (candidate / COMPLETED_FILENAME).exists():
+            if _is_loadable_checkpoint(candidate):
                 candidates.append((int(m1["samples"]), m2["run_id"], candidate))
 
     if candidates:
@@ -398,6 +465,7 @@ class FileSystemProvider(MetadataProvider):
         checkpoint_index: int,
         checkpoint_ttl: int,
         elapsed_tokens: int,
+        step: int,
     ):
         base_dir = checkpoint_dir_or_default(base_dir)
         path = Path(run.checkpoint_path(base_dir, elapsed_samples))
@@ -418,7 +486,7 @@ class FileSystemProvider(MetadataProvider):
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         write_metadata_file(
-            path, elapsed_samples, checkpoint_index, checkpoint_expiry, elapsed_tokens
+            path, elapsed_samples, checkpoint_index, checkpoint_expiry, elapsed_tokens, step
         )
 
         rpath = os.path.join(base_dir, run.name)
@@ -481,19 +549,32 @@ class MetadataManager:
             raise ValueError(
                 "Either `run_name` or `load` need to be specified to discover a checkpoint."
             )
+        latest = self._latest_checkpoint(run_name, load)
+        if latest is None and load is not None:
+            raise FileNotFoundError(f"User specified checkpoint load={load} not found!")
+        return latest
+
+    def _latest_checkpoint(
+        self, run_name: Optional[str], load: Optional[str]
+    ) -> Optional[tuple[CheckpointMeta, MetadataProvider]]:
+        found = self._discover(run_name, None)
+        if not found and load is not None:
+            found = self._discover(run_name, load)
+        if not found:
+            return None
+        return max(
+            found, key=lambda c: (c[0].load_type == LoadType.RESTART, int(c[0].elapsed_samples))
+        )
+
+    def _discover(
+        self, run_name: Optional[str], load: Optional[str]
+    ) -> list[tuple[CheckpointMeta, MetadataProvider]]:
         found = []
         for provider in self.providers:
             checkpoint = provider.discover_checkpoint(run_name=run_name, load=load)
             if checkpoint is not None:
                 found.append((checkpoint, provider))
-
-        if found:
-            latest = sorted(found, key=lambda c: c[0].elapsed_samples)[-1]
-            return latest
-
-        if load is not None:
-            raise FileNotFoundError(f"User specified checkpoint load={load} not found!")
-        return None
+        return found
 
     def restart_run(self) -> tuple[Run, Optional[CheckpointMeta]]:
         if self.__current_run is None:
@@ -504,22 +585,22 @@ class MetadataManager:
         run_name = self.__current_run.name
         load = self.__init_load
 
-        for provider in self.providers:
-            checkpoint = provider.discover_checkpoint(run_name=run_name, load=load)
-            if checkpoint is not None:
-                rank_logger.info(f"Discovered checkpoint to load: {checkpoint}")
-                if checkpoint.load_type == LoadType.RESTART:
-                    self.__current_run = self.__current_run.new_restart(
-                        reuse_run_id=getattr(self.__init_config, "reuse_run_id", False)
-                    )
-                else:
-                    parent_run = provider.get_run_info(checkpoint)
-                    self.__current_run = parent_run.new_child(
-                        run_name, reuse_run_id=getattr(self.__init_config, "reuse_run_id", False)
-                    )
-                self.__checkpoint = checkpoint
-                self._record_run(self.__current_run, self.__init_config)
-                return self.__current_run, checkpoint
+        latest = self._latest_checkpoint(run_name, load)
+        if latest is not None:
+            checkpoint, provider = latest
+            rank_logger.info(f"Discovered checkpoint to load: {checkpoint}")
+            if checkpoint.load_type == LoadType.RESTART:
+                self.__current_run = self.__current_run.new_restart(
+                    reuse_run_id=getattr(self.__init_config, "reuse_run_id", False)
+                )
+            else:
+                parent_run = provider.get_run_info(checkpoint)
+                self.__current_run = parent_run.new_child(
+                    run_name, reuse_run_id=getattr(self.__init_config, "reuse_run_id", False)
+                )
+            self.__checkpoint = checkpoint
+            self._record_run(self.__current_run, self.__init_config)
+            return self.__current_run, checkpoint
 
         rank_logger.info(f"No checkpoint found on restart for {run_name!r}, starting from scratch")
         self.__current_run = Run.new_from_scratch(
@@ -534,6 +615,7 @@ class MetadataManager:
         elapsed_samples: int,
         checkpoint_index: int,
         elapsed_tokens: int,
+        step: int,
         checkpoint_ttl: int = datetime.timedelta(weeks=2).total_seconds(),
     ):
         from xrex.utils.toolbox_notify import notify_checkpoint_async
@@ -549,22 +631,46 @@ class MetadataManager:
                 checkpoint_index=checkpoint_index,
                 checkpoint_ttl=checkpoint_ttl,
                 elapsed_tokens=elapsed_tokens,
+                step=step,
             )
         path = run.checkpoint_path(base_dir, elapsed_samples)
         rank_logger.info(f"Recorded checkpoint {elapsed_samples=} {path=}")
-        notify_checkpoint_async(path)
+        if any(isinstance(p, FileSystemProvider) for p in self.providers):
+            notify_checkpoint_async(path)
 
     def _record_run(self, run: Run, config: Jsonable):
         for provider in self.providers:
             provider.record_run(run, config)
 
 
-def build_metadata_manager(checkpoint_dir: str | None) -> MetadataManager:
-    checkpoint_dir = checkpoint_dir_or_default(checkpoint_dir)
-    providers: list[MetadataProvider] = [
-        FileSystemProvider(checkpoint_dir=checkpoint_dir),
-    ]
-    return MetadataManager(providers)
+def build_metadata_manager(
+    checkpoint_dir: str | None, *, direct_o2: bool = False
+) -> MetadataManager:
+    from xrex.utils import checkpoint_o2
+
+    o2_only = checkpoint_o2.is_o2_only(checkpoint_dir)
+    local_dir = checkpoint_dir_or_default(checkpoint_dir)
+    if direct_o2 and o2_only:
+        return MetadataManager(
+            [
+                checkpoint_o2.O2MetadataProvider(
+                    checkpoint_o2.o2_root(checkpoint_dir),
+                    local_dir,
+                    required=True,
+                    direct=True,
+                ),
+            ]
+        )
+    return MetadataManager(
+        [
+            FileSystemProvider(checkpoint_dir=local_dir),
+            checkpoint_o2.O2MetadataProvider(
+                checkpoint_o2.o2_root(checkpoint_dir),
+                local_dir,
+                required=o2_only,
+            ),
+        ]
+    )
 
 
 def _new_run_id() -> str:
@@ -594,10 +700,11 @@ def _git_bin() -> str:
 
 
 def _commit_hash() -> str:
-    if settings.COMMIT_HASH_FILE:
-        job_path = Path(settings.COMMIT_HASH_FILE)
-        if job_path.exists():
-            return job_path.read_text().strip()
+    from xrex.utils.launch_env import read_experiment_git_commit_hash
+
+    kube_commit = read_experiment_git_commit_hash()
+    if kube_commit:
+        return kube_commit
 
     xai_root = os.getenv("XAI_ROOT")
 

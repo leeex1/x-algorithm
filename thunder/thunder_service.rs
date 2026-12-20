@@ -14,7 +14,10 @@ use xai_thunder_proto::{
     GetInNetworkPostsRequest, GetInNetworkPostsResponse, LightPost,
 };
 
-use crate::config::{MAX_INPUT_LIST_SIZE, MAX_POSTS_TO_RETURN, MAX_VIDEOS_TO_RETURN};
+use crate::config::{
+    MAX_INPUT_LIST_SIZE, MAX_ORIGINAL_POSTS_PER_AUTHOR, MAX_POSTS_TO_RETURN,
+    MAX_REPLY_POSTS_PER_AUTHOR, MAX_VIDEOS_TO_RETURN,
+};
 use crate::metrics::{
     Timer, GET_IN_NETWORK_POSTS_COUNT, GET_IN_NETWORK_POSTS_DURATION,
     GET_IN_NETWORK_POSTS_DURATION_WITHOUT_STRATO, GET_IN_NETWORK_POSTS_EXCLUDED_SIZE,
@@ -229,6 +232,18 @@ impl InNetworkPostsService for ThunderServiceImpl {
         };
         GET_IN_NETWORK_POSTS_MAX_RESULTS.observe(max_results as f64);
 
+        let limits = req.per_author_limits.unwrap_or_default();
+        let max_original_per_author = limits
+            .max_posts_per_author
+            .map_or(MAX_ORIGINAL_POSTS_PER_AUTHOR, |n| {
+                (n as usize).min(MAX_ORIGINAL_POSTS_PER_AUTHOR)
+            });
+        let max_secondary_per_author = limits
+            .max_replies_reposts_per_author
+            .map_or(MAX_REPLY_POSTS_PER_AUTHOR, |n| {
+                (n as usize).min(MAX_REPLY_POSTS_PER_AUTHOR)
+            });
+
         let following_count = following_user_ids.len();
         if following_count > MAX_INPUT_LIST_SIZE {
             warn!(
@@ -236,8 +251,10 @@ impl InNetworkPostsService for ThunderServiceImpl {
                 following_count, MAX_INPUT_LIST_SIZE, req.user_id
             );
         }
+        let mut seen_user_ids = HashSet::new();
         let following_user_ids: Vec<u64> = following_user_ids
             .into_iter()
+            .filter(|id| seen_user_ids.insert(*id))
             .take(MAX_INPUT_LIST_SIZE)
             .collect();
 
@@ -282,6 +299,8 @@ impl InNetworkPostsService for ThunderServiceImpl {
                     &exclude_tweet_ids,
                     start_time,
                     request_user_id,
+                    max_original_per_author,
+                    max_secondary_per_author,
                 )
             };
 
@@ -323,4 +342,43 @@ fn score_recent(mut light_posts: Vec<LightPost>, max_results: usize) -> Vec<Ligh
     light_posts.sort_unstable_by_key(|post| Reverse(post.created_at));
 
     light_posts.into_iter().take(max_results).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_duplicate_following_ids_return_each_post_once() {
+        let post_store = Arc::new(PostStore::default());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        post_store.insert_posts(
+            (1..=10)
+                .map(|post_id| LightPost {
+                    post_id,
+                    author_id: 7,
+                    created_at: now - post_id,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let service = ThunderServiceImpl::new(post_store, Arc::new(StratoClient::new()), 1000);
+
+        let response = service
+            .get_in_network_posts(Request::new(GetInNetworkPostsRequest {
+                user_id: 1,
+                following_user_ids: vec![7, 7, 7],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let unique: HashSet<i64> = response.posts.iter().map(|p| p.post_id).collect();
+        assert_eq!(response.posts.len(), 10);
+        assert_eq!(unique.len(), 10);
+    }
 }

@@ -6,6 +6,9 @@ from typing import List, Literal, Tuple, overload
 import numpy as np
 import numpy.typing as npt
 
+class PySemanticIdClient:
+    def __init__(self, endpoint: str, sid_num_levels: int) -> None: ...
+
 class PyMmEmbeddingsClient:
     def __init__(
         self,
@@ -18,9 +21,6 @@ class PyMmEmbeddingsClient:
         self, post_ids: npt.NDArray[np.int64], emb_dim: int
     ) -> npt.NDArray[np.float16]: ...
     def wait_until_ready(self) -> None: ...
-
-class PySemanticIdClient:
-    def __init__(self, endpoint: str, sid_num_levels: int) -> None: ...
 
 class RankingBatchPrep:
     def __init__(
@@ -177,6 +177,7 @@ class RecsysPredictorServer:
         channel_size: int = 2048,
         enqueue_timeout_ms: int = 1000,
         queue_max_staleness_ms: int = 0,
+        queue_batch_wait_ms: float = 0.0,
         mm_client: PyMmEmbeddingsClient | None = None,
         sid_client: PySemanticIdClient | None = None,
         user_id_table_size: int = 100_000,
@@ -211,6 +212,7 @@ class RecsysPredictorServer:
         num_post_bool_features: int = 0,
         num_post_float_features: int = 0,
         num_post_int64_features: int = 0,
+        enable_stale_post: bool = False,
         enable_async_response_compression: bool = False,
         sid_num_levels: int = 0,
         enable_deadline_admission: bool = False,
@@ -230,6 +232,7 @@ class RecsysPredictorServer:
         tls_cert_path: str | None = None,
         tls_key_path: str | None = None,
         tls_client_ca_path: str | None = None,
+        dscp: int | None = None,
     ) -> None: ...
     def set_ready(self, is_ready: bool) -> None: ...
     def check_reload_request(self) -> bool: ...
@@ -244,6 +247,7 @@ class RecsysPredictorServer:
     def wait(self, timeout: timedelta | None) -> None: ...
     def dequeue(self) -> PredictRequestBatch | None: ...
     def set_serving_prefix(self, prefix: str) -> None: ...
+    def forget_copy_prefix(self, prefix: str) -> None: ...
     def take_reload_directive(self) -> Tuple[List[str], str] | None: ...
     def publish_peer_manifest(
         self,
@@ -277,6 +281,7 @@ class RecsysRetrievalPredictorServer:
         channel_size: int = 2048,
         enqueue_timeout_ms: int = 1000,
         queue_max_staleness_ms: int = 0,
+        queue_batch_wait_ms: float = 0.0,
         mm_client: PyMmEmbeddingsClient | None = None,
         sid_client: PySemanticIdClient | None = None,
         user_id_table_size: int = 100_000,
@@ -311,6 +316,7 @@ class RecsysRetrievalPredictorServer:
         num_post_bool_features: int = 0,
         num_post_float_features: int = 0,
         num_post_int64_features: int = 0,
+        enable_stale_post: bool = False,
         enable_async_response_compression: bool = False,
         sid_num_levels: int = 0,
         enable_deadline_admission: bool = False,
@@ -330,6 +336,7 @@ class RecsysRetrievalPredictorServer:
         tls_cert_path: str | None = None,
         tls_key_path: str | None = None,
         tls_client_ca_path: str | None = None,
+        dscp: int | None = None,
     ) -> None: ...
     def set_ready(self, is_ready: bool) -> None: ...
     def check_reload_request(self) -> bool: ...
@@ -344,6 +351,7 @@ class RecsysRetrievalPredictorServer:
     def wait(self, timeout: timedelta | None) -> None: ...
     def dequeue(self) -> RetrieveRequestBatch | None: ...
     def set_serving_prefix(self, prefix: str) -> None: ...
+    def forget_copy_prefix(self, prefix: str) -> None: ...
     def take_reload_directive(self) -> Tuple[List[str], str] | None: ...
     def publish_peer_manifest(
         self,
@@ -483,6 +491,9 @@ def remove_old_from_storage(
     storage_url: str, n: int, name_size_pairs: List[Tuple[str, int]]
 ) -> None: ...
 def adler32_parallel(data: npt.NDArray[np.uint8]) -> int: ...
+def adler32_parallel_checked(
+    data: npt.NDArray[np.uint8], dtype: str | None = None
+) -> Tuple[int, bool]: ...
 def adler32_combine_py(checksum1: int, checksum2: int, len2: int) -> int: ...
 def adler32_shard_partial(
     shard: npt.NDArray[np.uint8],
@@ -491,6 +502,14 @@ def adler32_shard_partial(
     total_cols: int,
     num_chunks: int,
 ) -> npt.NDArray[np.uint32]: ...
+def adler32_shard_partial_checked(
+    shard: npt.NDArray[np.uint8],
+    shard_width: int,
+    shard_index: int,
+    total_cols: int,
+    num_chunks: int,
+    dtype: str | None = None,
+) -> Tuple[npt.NDArray[np.uint32], bool]: ...
 def adler32_combine_partials(
     partials: npt.NDArray[np.uint32],
     total_len: int,

@@ -1,137 +1,222 @@
-pub const ENV_GRPC_MTLS_ENABLED: &str = "GRPC_MTLS_ENABLED";
-pub const ENV_GRPC_MTLS_SERVER_KEY_PATH: &str = "GRPC_MTLS_SERVER_KEY_PATH";
-pub const ENV_GRPC_MTLS_SERVER_CRT_PATH: &str = "GRPC_MTLS_SERVER_CRT_PATH";
-pub const ENV_GRPC_MTLS_SERVER_CHAIN_PATH: &str = "GRPC_MTLS_SERVER_CHAIN_PATH";
-pub const ENV_GRPC_MTLS_CLIENT_CA_PATH: &str = "GRPC_MTLS_CLIENT_CA_PATH";
-pub const ENV_FALLBACK_CACHE_SERVE_STALE_ENABLED: &str = "VF_FALLBACK_CACHE_SERVE_STALE_ENABLED";
-pub const ENV_FALLBACK_CACHE_POPULATE_ENABLED: &str = "VF_FALLBACK_CACHE_POPULATE_ENABLED";
-pub const ENV_MEDIA_FALLBACK_CACHE_SERVE_STALE_ENABLED: &str =
-    "VF_MEDIA_FALLBACK_CACHE_SERVE_STALE_ENABLED";
-pub const ENV_MEDIA_FALLBACK_CACHE_POPULATE_ENABLED: &str =
-    "VF_MEDIA_FALLBACK_CACHE_POPULATE_ENABLED";
+pub const ENV_AUTHOR_CACHE_CAPACITY: &str = "VF_AUTHOR_CACHE_CAPACITY";
+pub const ENV_TWEET_CACHE_CAPACITY: &str = "VF_TWEET_CACHE_CAPACITY";
+pub const ENV_PURE_CORE_READ_THROUGH: &str = "VF_PURE_CORE_READ_THROUGH";
+pub const ENV_TWEET_FOR_VISIBILITY_CORE: &str = "VF_TWEET_FOR_VISIBILITY_CORE";
+pub const ENV_REFERENCE: &str = "VF_REFERENCE";
+pub const ENV_DARK_TRAFFIC_ENABLED: &str = "DARK_TRAFFIC_ENABLED";
+pub const ENV_APP_ENV: &str = "APP_ENV";
+pub const ENV_FS_PATH: &str = "VF_FS_PATH";
+pub const ENV_GIZMODUCK_CLIENT_ID: &str = "VF_GIZMODUCK_CLIENT_ID";
 
-pub fn fallback_cache_serve_stale_enabled() -> bool {
-    parse_env_flag(
-        std::env::var(ENV_FALLBACK_CACHE_SERVE_STALE_ENABLED)
-            .ok()
-            .as_deref(),
+const DEFAULT_FS_PATH: &str = "/usr/local/config/features/visibility/main/rust_vf.yml";
+
+pub fn fs_path() -> String {
+    std::env::var(ENV_FS_PATH).unwrap_or_else(|_| DEFAULT_FS_PATH.to_string())
+}
+
+pub(crate) fn gizmoduck_client_id() -> String {
+    resolve_gizmoduck_client_id(
+        std::env::var(ENV_GIZMODUCK_CLIENT_ID).ok().as_deref(),
+        std::env::var(ENV_APP_ENV).ok().as_deref(),
     )
 }
 
-pub fn fallback_cache_populate_enabled() -> bool {
-    parse_env_flag(
-        std::env::var(ENV_FALLBACK_CACHE_POPULATE_ENABLED)
-            .ok()
-            .as_deref(),
-    )
-}
-
-pub fn media_fallback_cache_serve_stale_enabled() -> bool {
-    parse_env_flag(
-        std::env::var(ENV_MEDIA_FALLBACK_CACHE_SERVE_STALE_ENABLED)
-            .ok()
-            .as_deref(),
-    )
-}
-
-pub fn media_fallback_cache_populate_enabled() -> bool {
-    parse_env_flag(
-        std::env::var(ENV_MEDIA_FALLBACK_CACHE_POPULATE_ENABLED)
-            .ok()
-            .as_deref(),
-    )
-}
-
-fn parse_env_flag(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct GrpcMtlsConfig {
-    pub server_key_path: String,
-    pub server_crt_path: String,
-    pub server_chain_path: Option<String>,
-    pub client_ca_path: String,
-}
-
-impl GrpcMtlsConfig {
-    pub fn from_env() -> anyhow::Result<Option<Self>> {
-        let enabled = parse_env_flag(std::env::var(ENV_GRPC_MTLS_ENABLED).ok().as_deref());
-
-        if !enabled {
-            return Ok(None);
-        }
-
-        let server_key_path = std::env::var(ENV_GRPC_MTLS_SERVER_KEY_PATH)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("{ENV_GRPC_MTLS_SERVER_KEY_PATH} must be set"))?;
-
-        let server_crt_path = std::env::var(ENV_GRPC_MTLS_SERVER_CRT_PATH)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("{ENV_GRPC_MTLS_SERVER_CRT_PATH} must be set"))?;
-
-        let server_chain_path = std::env::var(ENV_GRPC_MTLS_SERVER_CHAIN_PATH)
-            .ok()
-            .filter(|v| !v.is_empty());
-
-        let client_ca_path = std::env::var(ENV_GRPC_MTLS_CLIENT_CA_PATH)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("{ENV_GRPC_MTLS_CLIENT_CA_PATH} must be set"))?;
-
-        Ok(Some(Self {
-            server_key_path,
-            server_crt_path,
-            server_chain_path,
-            client_ca_path,
-        }))
+pub fn resolve_gizmoduck_client_id(configured: Option<&str>, app_env: Option<&str>) -> String {
+    match configured {
+        Some(id) => id.to_string(),
+        None => format!("visibility-filtering-service.{}", app_env.unwrap_or("prod")),
     }
+}
 
-    pub fn server_tls_config(&self) -> anyhow::Result<tonic::transport::ServerTlsConfig> {
-        let mut cert_pem = std::fs::read(&self.server_crt_path)?;
-        let key_pem = std::fs::read(&self.server_key_path)?;
-        let client_ca_pem = std::fs::read(&self.client_ca_path)?;
+#[expect(clippy::panic, reason = "startup fail-fast on misconfiguration")]
+pub(crate) fn refuse_reference() {
+    if let Ok(reference) = std::env::var(ENV_REFERENCE)
+        && reference != "none"
+    {
+        panic!("{ENV_REFERENCE}={reference} needs the staging binary's serve");
+    }
+}
 
-        if let Some(chain_path) = self.server_chain_path.as_ref() {
-            let chain_pem = std::fs::read(chain_path)?;
-            if !cert_pem.ends_with(b"\n") {
-                cert_pem.push(b'\n');
-            }
-            cert_pem.extend_from_slice(&chain_pem);
-        }
+pub(crate) fn refuse_test_users_in_prod() {
+    refuse_test_users(std::env::var(ENV_APP_ENV).ok().as_deref());
+}
 
-        let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
-        let client_ca = tonic::transport::Certificate::from_pem(client_ca_pem);
+#[expect(clippy::panic, reason = "startup fail-fast on misconfiguration")]
+fn refuse_test_users(app_env: Option<&str>) {
+    if app_env == Some("prod") {
+        panic!("--test-users is staging-only, but {ENV_APP_ENV}=prod");
+    }
+}
 
-        Ok(tonic::transport::ServerTlsConfig::new()
-            .identity(identity)
-            .client_ca_root(client_ca))
+pub(crate) fn logs_ddg_impressions() -> bool {
+    app_env_logs_ddg_impressions(std::env::var(ENV_APP_ENV).ok().as_deref())
+}
+
+pub fn app_env_logs_ddg_impressions(app_env: Option<&str>) -> bool {
+    app_env == Some("prod")
+}
+
+const DEFAULT_CACHE_CAPACITY: usize = 1_000_000;
+
+pub(crate) fn author_cache_capacity() -> Option<usize> {
+    cache_capacity(ENV_AUTHOR_CACHE_CAPACITY)
+}
+
+pub(crate) fn tweet_cache_capacity() -> Option<usize> {
+    cache_capacity(ENV_TWEET_CACHE_CAPACITY)
+}
+
+fn cache_capacity(name: &str) -> Option<usize> {
+    let value = std::env::var(name).ok();
+    let capacity = parse_capacity(value.as_deref());
+    if let Some(value) = value
+        && value.trim().parse::<usize>().is_err()
+    {
+        tracing::warn!(
+            name,
+            value,
+            ?capacity,
+            "unparsable cache capacity; keeping the default"
+        );
+    }
+    capacity
+}
+
+fn parse_capacity(value: Option<&str>) -> Option<usize> {
+    let capacity = value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CACHE_CAPACITY);
+    (capacity > 0).then_some(capacity)
+}
+
+pub(crate) fn pure_core_read_through() -> bool {
+    parse_env_flag_default(
+        std::env::var(ENV_PURE_CORE_READ_THROUGH).ok().as_deref(),
+        true,
+    )
+}
+
+pub(crate) fn tweet_for_visibility_core() -> bool {
+    parse_env_flag_default(
+        std::env::var(ENV_TWEET_FOR_VISIBILITY_CORE).ok().as_deref(),
+        false,
+    )
+}
+
+pub(crate) fn parse_env_flag_default(value: Option<&str>, default: bool) -> bool {
+    match value {
+        None => default,
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_env_flag;
+    use super::{
+        DEFAULT_CACHE_CAPACITY, app_env_logs_ddg_impressions, parse_capacity,
+        parse_env_flag_default, refuse_test_users, resolve_gizmoduck_client_id,
+    };
 
     #[test]
-    fn parses_enabled_environment_values() {
-        for value in ["1", "true", "TRUE", "yes", "on"] {
-            assert!(parse_env_flag(Some(value)), "{value}");
+    fn only_prod_refuses_test_users() {
+        refuse_test_users(Some("staging"));
+        refuse_test_users(None);
+        assert!(std::panic::catch_unwind(|| refuse_test_users(Some("prod"))).is_err());
+    }
+
+    #[test]
+    fn only_prod_logs_ddg_impressions() {
+        for (app_env, expected) in [
+            (Some("prod"), true),
+            (Some("staging"), false),
+            (Some("devel"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                app_env_logs_ddg_impressions(app_env),
+                expected,
+                "{app_env:?}"
+            );
         }
     }
 
     #[test]
-    fn missing_or_disabled_environment_values_are_off() {
-        assert!(!parse_env_flag(None));
-        for value in ["", "0", "false", "FALSE", "no", "off", "other"] {
-            assert!(!parse_env_flag(Some(value)), "{value}");
+    fn zero_turns_a_cache_off_and_an_unparsable_capacity_keeps_the_default() {
+        for (value, expected) in [
+            (None, Some(DEFAULT_CACHE_CAPACITY)),
+            (Some(""), Some(DEFAULT_CACHE_CAPACITY)),
+            (Some("-5"), Some(DEFAULT_CACHE_CAPACITY)),
+            (Some("-1"), Some(DEFAULT_CACHE_CAPACITY)),
+            (Some("2M"), Some(DEFAULT_CACHE_CAPACITY)),
+            (Some("0"), None),
+            (Some(" 0 "), None),
+            (Some(" 2000000 "), Some(2_000_000)),
+        ] {
+            assert_eq!(parse_capacity(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn client_ids_default_to_historical_values_and_overrides_win() {
+        assert_eq!(
+            resolve_gizmoduck_client_id(None, Some("prod")),
+            "visibility-filtering-service.prod"
+        );
+        assert_eq!(
+            resolve_gizmoduck_client_id(None, Some("staging")),
+            "visibility-filtering-service.staging"
+        );
+        assert_eq!(
+            resolve_gizmoduck_client_id(None, None),
+            "visibility-filtering-service.prod"
+        );
+        assert_eq!(
+            resolve_gizmoduck_client_id(Some("custom-gizmoduck-id"), Some("prod")),
+            "custom-gizmoduck-id"
+        );
+    }
+
+    #[test]
+    fn environment_flags_accept_only_enabled_values() {
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("FALSE"), false),
+            (Some("no"), false),
+            (Some("off"), false),
+            (Some("other"), false),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some("yes"), true),
+            (Some("on"), true),
+        ] {
+            assert_eq!(parse_env_flag_default(value, false), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn default_on_environment_flags_honor_explicit_false_and_keep_default_otherwise() {
+        for (value, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("other"), true),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("FALSE"), false),
+            (Some("no"), false),
+            (Some("off"), false),
+        ] {
+            assert_eq!(parse_env_flag_default(value, true), expected, "{value:?}");
         }
     }
 }

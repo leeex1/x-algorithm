@@ -6,6 +6,7 @@ import importlib.util
 import os
 import random
 import logging
+import re
 import shutil
 import uuid
 
@@ -20,10 +21,10 @@ from xrex.driver.config_factory import build_eval_configs
 from xrex.driver.run import pin_visible_devices, run_driver_train
 from xrex.utils import cluster
 
-import xrex.inference.sid_services
 import xrex.inference.serving_services
 
-for _family in ("xrex.inference.gen_recs_services",):
+_OPTIONAL_FAMILIES = ("xrex.inference.reply_services",)
+for _family in _OPTIONAL_FAMILIES:
     if importlib.util.find_spec(_family) is not None:
         importlib.import_module(_family)
 
@@ -34,6 +35,29 @@ log_level_str = os.environ.get("LOG_LEVEL", "INFO")
 log_level = getattr(logging, log_level_str.upper(), logging.INFO)
 logger = logging.getLogger()
 logger.setLevel(log_level)
+
+
+class _BatchLogSampler(logging.Filter):
+    _PREFIX = re.compile(r"^\[batch=(-?\d+)\]")
+
+    def __init__(self, every: int):
+        super().__init__()
+        self.every = every
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        m = self._PREFIX.match(record.getMessage())
+        if m is None:
+            return True
+        batch_id = int(m.group(1))
+        return batch_id < 0 or batch_id % self.every == 0
+
+
+def install_batch_log_sampler(every: int) -> None:
+    if every <= 1:
+        return
+    sampler = _BatchLogSampler(every)
+    for name in ("xrex.inference.model_runner", "xrex.inference.h2d"):
+        logging.getLogger(name).addFilter(sampler)
 
 
 def str2bool(value: str) -> bool:
@@ -357,6 +381,8 @@ def run(
     runner.channel_size = args.channel_size
     runner.enqueue_timeout_ms = args.enqueue_timeout_ms
     runner.queue_max_staleness_ms = args.queue_max_staleness_ms
+    runner.queue_batch_wait_ms = args.queue_batch_wait_ms
+    runner.reload_trigger_poll_interval_s = args.reload_trigger_poll_interval_ms / 1000.0
     runner.enable_deadline_admission = args.enable_deadline_admission
     runner.deadline_margin_ms = args.deadline_margin_ms
     runner.deadline_post_ms = args.deadline_post_ms
@@ -366,16 +392,17 @@ def run(
     runner.use_pinned_d2h = args.use_pinned_d2h
     runner.pinned_d2h_num_buffers = args.pinned_d2h_num_buffers
     runner.embedding_gather_threads = args.embedding_gather_threads
-    if hasattr(runner, "enable_bloom_filter"):
-        runner.enable_bloom_filter = args.enable_bloom_filter
-        runner.enable_topic_filter = args.enable_topic_filter
+    runner.enable_bloom_filter = args.enable_bloom_filter
+    runner.enable_topic_filter = args.enable_topic_filter
     runner.fake_mm_embeddings = args.fake_mm_embeddings
     runner.enable_async_response_compression = args.enable_async_response_compression
+    runner.sid_endpoint = args.sid_endpoint
     runner.enable_hotswap = args.enable_hotswap
     runner.hotswap_download_rate_limit_gbps = args.hotswap_download_rate_limit_gib_per_s
     runner.hotswap_download_max_concurrent = args.hotswap_download_max_concurrent
     runner.hotswap_stage_rate_limit_gbps = args.hotswap_stage_rate_limit_gib_per_s
     runner.hotswap_stage_chunk_mib = args.hotswap_stage_chunk_mib
+    runner.hotswap_malloc_trim = args.hotswap_malloc_trim
     if args.worker_id is not None:
         runner.worker_id = args.worker_id
     if args.num_workers is not None:
@@ -383,14 +410,6 @@ def run(
     runner.log_rotate = args.log_rotate
     runner.log_rotate_max_bytes = args.log_rotate_max_bytes
     runner.log_rotate_backup_count = args.log_rotate_backup_count
-    if args.sid_endpoint is not None:
-        runner.sid_endpoint = args.sid_endpoint
-    if hasattr(runner, "beam_width") and args.beam_width != 1:
-        runner.beam_width = args.beam_width
-    if hasattr(runner, "decode_levels") and args.decode_levels != 0:
-        runner.decode_levels = args.decode_levels
-    if hasattr(runner, "num_generate") and args.num_generate > 1:
-        runner.num_generate = args.num_generate
     runner.checkpoint_config.no_opt_state = True
 
     base_overrides = [
@@ -439,8 +458,8 @@ if __name__ == "__main__":
             "(requests above the largest bucket clamp to it). The largest bucket "
             "sizes the model buffers and the engine's max batch. Ranking & "
             "retrieval only: for those service types, unset defaults to one "
-            "bucket per size from 1 to --bs_per_device; gen_recs ignores "
-            "this and runs a single --bs_per_device batch."
+            "bucket per size from 1 to --bs_per_device; other service types "
+            "run a single --bs_per_device batch."
         ),
     )
     parser.add_argument(
@@ -463,7 +482,16 @@ if __name__ == "__main__":
         "--copy_url",
         type=str,
         default="",
-        help="address of a weight source, typically trainer",
+        help="address of a weight source, typically trainer; an https:// prefix opts into TLS",
+    )
+    parser.add_argument("--copy_tls_ca", type=str, default="", help="CA PEM verifying the server")
+    parser.add_argument("--copy_tls_cert", type=str, default="", help="client cert PEM (mTLS)")
+    parser.add_argument("--copy_tls_key", type=str, default="", help="client key PEM (mTLS)")
+    parser.add_argument(
+        "--copy_tls_server_name",
+        type=str,
+        default="",
+        help="hostname-verification override matching a server cert SAN",
     )
     parser.add_argument(
         "--grpc_port",
@@ -516,6 +544,31 @@ if __name__ == "__main__":
         type=int,
         default=1000,
         help="Timeout in ms for enqueueing requests (default: 1000)",
+    )
+    parser.add_argument(
+        "--queue_batch_wait_ms",
+        type=float,
+        default=0.0,
+        help=(
+            "Dequeue batching window in ms. 0 (default) returns whatever is buffered; "
+            "> 0 waits up to this long for a first item when the queue is empty, or to fill "
+            "the batch when it isn't, so host-bound models amortize per-batch work."
+        ),
+    )
+    parser.add_argument(
+        "--reload_trigger_poll_interval_ms",
+        type=float,
+        default=0.0,
+        help="Multi-worker: min interval between shm reload-trigger polls (0 = every loop).",
+    )
+    parser.add_argument(
+        "--batch_log_every",
+        type=int,
+        default=1,
+        help=(
+            "Emit the per-batch '[batch=N] ...' timing log lines only for every Nth batch "
+            "(1 = every batch). Each batch logs ~10 lines, which is measurable at high QPS."
+        ),
     )
     parser.add_argument(
         "--queue_max_staleness_ms",
@@ -639,29 +692,23 @@ if __name__ == "__main__":
     parser.add_argument(
         "--use_pinned_d2h",
         type=str2bool,
-        default=False,
+        default=True,
         help="Use CUDA pinned host memory for D2H transfer (~50 GB/s vs JAX's ~3 GB/s). "
-        "Saves ~29ms/inference.",
+        "Saves ~29ms/inference. Default True; pass False to opt out.",
     )
     parser.add_argument(
         "--pinned_d2h_num_buffers",
         type=int,
         default=3,
-        help="Number of pinned host buffers per output shape when --use_pinned_d2h is enabled. "
-        "Only needs to cover the Python pipeline depth (not Rust reply threads) since "
-        "reply_request() copies into heap memory before donating to Rust.",
+        help="Floor for the number of pinned host buffers per output shape when "
+        "--use_pinned_d2h is enabled; the runner auto-raises it to "
+        "len(retrieval_dataset_types)+1 to cover all transfers within one batch.",
     )
     parser.add_argument(
         "--embedding_gather_threads",
         type=int,
         default=16,
         help="Threads for the Rust embedding gather.",
-    )
-    parser.add_argument(
-        "--num_generate",
-        type=int,
-        default=1,
-        help="Number of embeddings to generate autoregressively (gen_recs only, default: 1)",
     )
     parser.add_argument(
         "--enable_bloom_filter",
@@ -688,6 +735,12 @@ if __name__ == "__main__":
         help="Enable async gRPC response compression (zstd, off the tokio executor).",
     )
     parser.add_argument(
+        "--sid_endpoint",
+        type=str,
+        default=None,
+        help="Reply ranker: SID root (http://host:port) for request-path hydration.",
+    )
+    parser.add_argument(
         "--enable_hotswap",
         type=str2bool,
         default=False,
@@ -705,6 +758,14 @@ if __name__ == "__main__":
         help="Cap the live-swap host->GPU staging bandwidth in GiB/s so staging "
         "does not starve per-request embedding H2D. None = unlimited / single "
         "device_put per leaf (default). Only used by the live swap path.",
+    )
+    parser.add_argument(
+        "--hotswap_malloc_trim",
+        type=str2bool,
+        default=True,
+        help="glibc malloc_trim(0) on the coordinator thread after each applied "
+        "hotswap; returns the cycle's freed pages (glibc slots otherwise "
+        "ratchet ~196 MiB/cycle). No-op under jemalloc.",
     )
     parser.add_argument(
         "--hotswap_stage_chunk_mib",
@@ -765,38 +826,6 @@ if __name__ == "__main__":
         help="Number of rotated backup files to keep (default: 7, ~21GB total ≈ 3 days at inference log rates).",
     )
     parser.add_argument(
-        "--beam_width",
-        type=int,
-        default=1,
-        help=(
-            "Parallel beam width for SID retrieval decode (default 1). "
-            "Each beam SID maps to ≤1 corpus post; reply filled to large_k "
-            "in beam-score order. Set at server boot — restart to change. "
-            "Only consumed when --service_type=sid_retrieval."
-        ),
-    )
-    parser.add_argument(
-        "--decode_levels",
-        type=int,
-        default=0,
-        help=(
-            "SID retrieval: stop the autoregressive beam search after the "
-            "first N levels. 0 (default) = full decode (cfg.sid_num_levels, "
-            "typically 6). Smaller N speeds up beam decode roughly linearly "
-            "but makes each beam SID a prefix matching many corpus posts."
-        ),
-    )
-    parser.add_argument(
-        "--sid_endpoint",
-        type=str,
-        default=None,
-        help=(
-            "gRPC endpoint of the SID service for SID-aware retrieval inference. "
-            "Required when the model uses use_post_sid=True. The endpoint must match "
-            "the model's trained sid_codebook_size."
-        ),
-    )
-    parser.add_argument(
         "--jax_compilation_cache_dir",
         type=str,
         default=os.environ.get("JAX_COMPILATION_CACHE_DIR", ""),
@@ -845,5 +874,14 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+    install_batch_log_sampler(args.batch_log_every)
+    for flag, env in (
+        ("copy_tls_ca", "COPY_PORT_TLS_CA"),
+        ("copy_tls_cert", "COPY_PORT_TLS_CERT"),
+        ("copy_tls_key", "COPY_PORT_TLS_KEY"),
+        ("copy_tls_server_name", "COPY_PORT_TLS_SERVER_NAME"),
+    ):
+        if value := getattr(args, flag):
+            os.environ[env] = value
     pin_visible_devices(args.num_devices_per_process)
     run(args=args)

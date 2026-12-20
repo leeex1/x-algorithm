@@ -24,6 +24,7 @@ from jax.sharding import PartitionSpec as P
 from opentelemetry import trace
 
 from xai_configlib import Config, configclass
+
 from xrex.configs.config import Dataset
 from xrex.eval.eval_utils import (
     EvalModule,
@@ -41,7 +42,6 @@ from xai_checkpointing import checksum
 from xai_checkpointing import common as checkpointing_common
 from xai_checkpointing import load as checkpointing_load
 from xai_checkpointing.tree_util import tree_to_dict
-
 from xrex.models.model_utils import Parameter, unwrap_tree
 from xrex.models.recsys_model import RecsysAggregatedModelConfig
 from xrex.models.recsys_two_tower_model import RecsysTwoTowerModelConfig
@@ -57,7 +57,7 @@ from xrex.train.misc import (
     TrainingStateProtocol,
 )
 from xrex.train.parallel_config import ParallelConfig
-from xrex.utils import checkpointing, metadata
+from xrex.utils import checkpoint_o2, checkpointing, metadata
 from xrex.utils import metrics as metrics_utils
 from xrex.utils.aot import JittedOrCompiled, TracedWithOptions, compile_or_load_all_traced
 from xrex.utils.metadata import CheckpointMeta
@@ -78,6 +78,8 @@ rank_logger = logging.getLogger("rank")
 tracer = trace.get_tracer(__name__)
 
 DEFAULT_COORDINATOR_PORT = 1234
+
+_O2_UPLOAD_HEARTBEAT_SECS = 60.0
 
 
 def default_name():
@@ -182,6 +184,7 @@ class Trainer(Config):
     precision_level: int = 2
     rng_seed: int = 42
     startup_profile: bool = False
+    overlap_step_host_work: bool = False
 
     jax_profile: bool = False
     jax_profile_rank: int = 0
@@ -203,6 +206,10 @@ class Trainer(Config):
     aot_dump_loc: bool = False
     dump_all_hlos: bool = False
     aot_cache_dir: str = "/tmp/jax_aot_cache/"
+    aot_each_rank_reads: bool = True
+    aot_rank_read_timeout_s: float = 5.0
+    aot_precompile_wait_s: float = 240.0
+    aot_precompile_stale_s: float = 120.0
     aot_metrics: dict[str, dict[str, float]] | None = None
 
     xla_flag_overrides: dict[str, str] = field(default_factory=dict)
@@ -243,6 +250,13 @@ class Trainer(Config):
         init=False, repr=False, compare=False, default=lambda *_a, **_kw: 1.0
     )
     current_ckpt_index: int = field(init=False, repr=False, compare=False, default=0)
+
+    @property
+    def step(self) -> int:
+        state = self.state[0] if isinstance(self.state, list) else self.state
+        step = state.step + 0
+        step = step.item()
+        return step
 
     data_first_read_timeout = 60
     data_read_timeout = 30
@@ -394,7 +408,7 @@ class Trainer(Config):
         return batch
 
     def create_optim(self) -> None:
-        self.optim = self.optim_config.make()
+        self.optim = self.optim_config.make(self.mesh)
         if self.lr_schedule_in_samples_config is not None:
             assert isinstance(self.lr_schedule_in_samples_config, BaseSampleSchedule)
             assert self.optim_config.learning_rate == 1.0
@@ -722,9 +736,10 @@ class Trainer(Config):
         if jax.default_backend() != "gpu":
             host_memory_kind = "unpinned_host"
 
-        self.host_sharding = self.adjust_host_sharding(
-            jax.tree.map(lambda s: s.with_memory_kind(host_memory_kind), self.state_sharding)
+        self.reload_host_sharding = jax.tree.map(
+            lambda s: s.with_memory_kind(host_memory_kind), self.state_sharding
         )
+        self.host_sharding = self.adjust_host_sharding(self.reload_host_sharding)
 
         def h2d_copy(src, dst):
             dst = jax.device_put(src, self.state_sharding)
@@ -736,8 +751,8 @@ class Trainer(Config):
         self.reload_state = JittedOrCompiled(
             jax.jit(
                 h2d_copy,
-                in_shardings=(self.host_sharding, self.state_sharding),
-                out_shardings=(self.host_sharding, self.state_sharding),
+                in_shardings=(self.reload_host_sharding, self.state_sharding),
+                out_shardings=(self.reload_host_sharding, self.state_sharding),
                 donate_argnums=(0, 1),
                 keep_unused=True,
             )
@@ -761,20 +776,6 @@ class Trainer(Config):
         self.register_jit_function(self.iden_jit, self.state_shape, phase="early")
 
         unwrapped_state_shape = unwrap_tree(self.state_shape)
-
-        def norm(tree):
-            return jax.tree.map(
-                lambda x: jnp.sqrt(jnp.sum(jnp.square(x.astype(jnp.float32)))), tree
-            )
-
-        self.norm_jit = JittedOrCompiled(
-            jax.jit(
-                norm,
-                in_shardings=(self.state_sharding,),
-                out_shardings=jax.sharding.NamedSharding(self.mesh, P()),
-            )
-        )
-        self.register_jit_function(self.norm_jit, unwrapped_state_shape, phase="early")
 
         def compute_checksums(state):
             return checksum.compute_checksums(state, self.state_sharding, self.mesh)
@@ -829,7 +830,7 @@ class Trainer(Config):
 
     def checksum_dict(self):
         unwrapped_state = unwrap_tree(self.state)
-        checksums = self.compute_checksums_jit(unwrapped_state)
+        checksums = jax.device_get(self.compute_checksums_jit(unwrapped_state))
         return checksum.get_checksum_dict(
             unwrapped_state,
             self.state_sharding,
@@ -883,6 +884,10 @@ class Trainer(Config):
                     add_location_info=self.aot_dump_loc,
                 )
 
+        aot_summaries: dict[str, dict[str, Any]] | None = getattr(self, "_aot_summaries", None)
+        if aot_summaries is None:
+            aot_summaries = {}
+        self._aot_summaries = aot_summaries
         all_compiled, aot_metrics = compile_or_load_all_traced(
             traced,
             self.aot_cache_dir,
@@ -890,6 +895,12 @@ class Trainer(Config):
             str(self.ctx.run_dir),
             aot_dump=self.aot_dump,
             devices=self.mesh.devices,
+            summaries=aot_summaries,
+            each_rank_reads=self.aot_each_rank_reads,
+            rank_read_timeout_s=self.aot_rank_read_timeout_s,
+            precompile_run=self.name,
+            precompile_wait_s=self.aot_precompile_wait_s,
+            precompile_stale_s=self.aot_precompile_stale_s,
         )
         self.aot_metrics = {**(self.aot_metrics or {}), **aot_metrics}
         for name, c in all_compiled.items():
@@ -917,6 +928,7 @@ class Trainer(Config):
             self.state = self.init_jit(rng)
 
         loaded, self.elapsed_samples, self.elapsed_tokens = self.maybe_load_checkpoint(ctx)
+        self._discard_o2_checkpoint_download(ctx)
 
         if loaded:
             if self.reinit_on_load and ctx.checkpoint.is_manual_load():
@@ -1149,6 +1161,35 @@ class Trainer(Config):
         mask = checkpointing_common.get_load_mask(axes, srcs, self.mesh)
         return axes, srcs, mask
 
+    def purge_opt_state_on_load(self, host_state):
+        rank_logger.info("Not loading optimizer state from checkpoint")
+        return host_state.purge_opt_state()
+
+    def warm_start_staging_spec(self):
+        keep_fields = {"opt_state"}
+        if hasattr(self.state, "emb_table_state"):
+            keep_fields.add("emb_table_state")
+        return (lambda tree: tree.purge_opt_state()), keep_fields
+
+    def _uses_tensorstore_save(self) -> bool:
+        return self.checkpoint_config.save_method == "tensorstore"
+
+    def _discard_o2_checkpoint_download(self, ctx: TrainerContext) -> None:
+        if (
+            self.checkpoint_config.from_checkpoint
+            and ctx.checkpoint
+            and getattr(self, "_downloaded_o2_restore", False)
+            and checkpoint_o2.is_o2_path(ctx.checkpoint.source)
+        ):
+            checkpoint_o2.discard_download(
+                ctx.checkpoint.path,
+                process_index=jax.process_index(),
+                barrier=multihost_utils.sync_global_devices,
+            )
+
+    def restore_checkpoint_arrays(self, path, arrays, load_mask, rename, tag, on_replaced):
+        return {}
+
     def maybe_load_checkpoint(
         self, ctx: TrainerContext, tag: str | None = None
     ) -> tuple[bool, int, int]:
@@ -1156,28 +1197,140 @@ class Trainer(Config):
             rank_logger.info("Not loading checkpoint; starting from scratch")
             return False, 0, 0
 
+        from xai_checkpointing import o2_kvstore
+
+        is_o2_src = o2_kvstore.is_object_store_uri(
+            ctx.checkpoint.source
+        ) or o2_kvstore.is_object_store_uri(ctx.checkpoint.path)
+        use_direct_o2 = is_o2_src and (
+            o2_kvstore.is_object_store_uri(ctx.checkpoint.path)
+            or checkpoint_o2.direct_o2_restore_enabled(self.checkpoint_config.checkpoint_dir)
+        )
+        self._downloaded_o2_restore = False
+        if use_direct_o2:
+            o2_loc = (
+                ctx.checkpoint.source
+                if o2_kvstore.is_object_store_uri(ctx.checkpoint.source)
+                else ctx.checkpoint.path
+            )
+            o2_candidates = (o2_loc, o2_kvstore.join_uri(o2_loc, tag or "orbax-ckpt"))
+            o2_encrypted = any(
+                o2_kvstore.kv_exists(p, "_DEK") or checkpointing_load._is_encrypted_tree(p)
+                for p in o2_candidates
+            )
+            if (
+                o2_encrypted
+                and not getattr(checkpointing_load, "_SUPPORTS_O2_ENCRYPTED_RESTORE", False)
+                and checkpoint_o2.is_o2_path(ctx.checkpoint.source)
+                and not o2_kvstore.is_object_store_uri(ctx.checkpoint.path)
+            ):
+                rank_logger.info(
+                    "Encrypted O2 checkpoint %s falling back to .o2_restore download",
+                    ctx.checkpoint.source,
+                )
+                use_direct_o2 = False
+
+        if use_direct_o2:
+            checkpoint_loc = (
+                ctx.checkpoint.source
+                if o2_kvstore.is_object_store_uri(ctx.checkpoint.source)
+                else ctx.checkpoint.path
+            )
+            rank_logger.info(
+                "Streaming checkpoint directly from object store %s (skipping .o2_restore download)",
+                checkpoint_loc,
+            )
+        else:
+            if checkpoint_o2.is_o2_path(ctx.checkpoint.source):
+                checkpoint_o2.download_checkpoint(
+                    ctx.checkpoint.source,
+                    ctx.checkpoint.path,
+                    process_index=jax.process_index(),
+                    process_count=jax.process_count(),
+                    barrier=multihost_utils.sync_global_devices,
+                )
+                self._downloaded_o2_restore = True
+            checkpoint_loc = ctx.checkpoint.path
+
+        if o2_kvstore.is_object_store_uri(checkpoint_loc):
+            o2_candidates = (
+                checkpoint_loc,
+                o2_kvstore.join_uri(checkpoint_loc, tag or "orbax-ckpt"),
+            )
+            self._restored_encrypted = any(
+                o2_kvstore.kv_exists(p, "_DEK") or checkpointing_load._is_encrypted_tree(p)
+                for p in o2_candidates
+            )
+        else:
+            _src = Path(checkpoint_loc)
+            self._restored_encrypted = any(
+                (p / "_DEK").exists() or checkpointing_load._is_encrypted_tree(p)
+                for p in (_src, _src / (tag or "orbax-ckpt"))
+            )
+
+        do_not_load_opt_state = (
+            self.checkpoint_config.no_opt_state or self.reinit_on_load
+        ) and ctx.checkpoint.is_manual_load()
+
+        use_streamed_restore = (
+            self.checkpoint_config.restore_streamed
+            and ctx.checkpoint.format == "orbax"
+            and not self._uses_tensorstore_save()
+        )
+        if self.checkpoint_config.restore_streamed and not use_streamed_restore:
+            rank_logger.info(
+                "restore_streamed=True but falling back to whole-state staging "
+                "(format=%s, save_method=%s)",
+                ctx.checkpoint.format,
+                self.checkpoint_config.save_method,
+            )
+
+        if use_streamed_restore:
+            self.state = checkpointing_load.copy_aliased_arrays(self.state)
+
         restore_kind = next(
             k for k in jax.tree.leaves(jax.tree.map(lambda s: s.memory_kind, self.host_sharding))
         )
         restore_staging_sharding = jax.tree.map(
             lambda s: s.with_memory_kind(restore_kind), self.state_sharding
         )
-        self.host_state = jax.device_put(self.state, restore_staging_sharding)
+        warm_purge = None
+        warm_keep_fields: set[str] = set()
+        if do_not_load_opt_state and hasattr(self.state, "purge_opt_state"):
+            warm_purge, warm_keep_fields = self.warm_start_staging_spec()
+            rank_logger.info(
+                "Not loading optimizer state from checkpoint (params-only %s staging)",
+                "streamed" if use_streamed_restore else "pinned-host",
+            )
+            staged_state = warm_purge(self.state)
+            staged_sharding = warm_purge(restore_staging_sharding)
+        else:
+            do_not_load_opt_state = False
+            staged_state = self.state
+            staged_sharding = restore_staging_sharding
+
+        if use_streamed_restore:
+            self.host_state = None
+        else:
+            self.host_state = jax.device_put(staged_state, staged_sharding)
 
         rename = None
 
         loads: dict[str, dict[str, jax.Array]] = {}
+        independently_verified: dict[str, dict[str, int]] = {}
 
         if ctx.checkpoint.format == "orbax":
-            host_state = unwrap_tree(self.host_state)
-
-            do_not_load_opt_state = (
-                self.checkpoint_config.no_opt_state or self.reinit_on_load
-            ) and ctx.checkpoint.is_manual_load()
+            if use_streamed_restore:
+                host_state = jax.tree.map(
+                    lambda p: p.x if isinstance(p, Parameter) else p,
+                    staged_state,
+                    is_leaf=lambda x: isinstance(x, Parameter),
+                )
+            else:
+                host_state = unwrap_tree(self.host_state)
 
             if do_not_load_opt_state:
-                rank_logger.info("Not loading optimizer state from checkpoint")
-                host_state = host_state.purge_opt_state()
+                host_state = self.purge_opt_state_on_load(host_state)
 
             host_state = tree_to_dict(host_state)
             domains = None
@@ -1185,7 +1338,7 @@ class Trainer(Config):
             axes, srcs, mask = self._get_checkpoint_infos()
             mask = tree_to_dict(unwrap_tree(mask))
 
-            loads[ctx.checkpoint.path] = host_state
+            loads[checkpoint_loc] = host_state
 
             if ctx.checkpoint.is_manual_load():
                 if self.checkpoint_config.no_loading:
@@ -1219,20 +1372,83 @@ class Trainer(Config):
                             name = checkpointing_load.rename_tensor(name, rename_state_patterns)
                             loads[checkpoint_path][name] = tensor
 
+            if use_streamed_restore:
+                del staged_state
+
+                def _graft_replaced(pairs: list[tuple[jax.Array, jax.Array]]) -> None:
+                    id_map = {id(old): new for old, new in pairs}
+                    assert len(id_map) == len(pairs), (
+                        "restore_streamed does not support aliased state leaves: "
+                        "multiple loaded tensors share one device array"
+                    )
+                    grafted: set[int] = set()
+
+                    def _graft(x):
+                        new = id_map.get(id(x))
+                        if new is None:
+                            return x
+                        grafted.add(id(x))
+                        return new
+
+                    self.state = jax.tree.map(_graft, self.state)
+                    missing = len(id_map) - len(grafted)
+                    assert not missing, (
+                        f"{missing} loaded tensors were not grafted back into the state tree"
+                    )
+
             for checkpoint_path, partial_host_state in loads.items():
-                checkpointing_load.load_checkpoint(
+                independently_verified[checkpoint_path] = self.restore_checkpoint_arrays(
                     checkpoint_path,
                     partial_host_state,
-                    load_mask=mask,
-                    rename=rename,
-                    domains=domains,
-                    tag=tag,
-                    timeout=self.checkpoint_config.timeout_secs,
+                    mask,
+                    rename,
+                    tag,
+                    _graft_replaced if use_streamed_restore else None,
                 )
+                if use_streamed_restore:
+                    checkpointing_load.load_checkpoint_streamed(
+                        checkpoint_path,
+                        partial_host_state,
+                        load_mask=mask,
+                        rename=rename,
+                        domains=domains,
+                        tag=tag,
+                        timeout=self.checkpoint_config.timeout_secs,
+                        window_gb=self.checkpoint_config.restore_window_gb,
+                        window_cap_gb=(
+                            self.checkpoint_config.restore_concurrent_gb
+                            if self.checkpoint_config.restore_window_gb is None
+                            else None
+                        ),
+                        on_replaced=_graft_replaced,
+                    )
+                else:
+                    checkpointing_load.load_checkpoint(
+                        checkpoint_path,
+                        partial_host_state,
+                        load_mask=mask,
+                        rename=rename,
+                        domains=domains,
+                        tag=tag,
+                        timeout=self.checkpoint_config.timeout_secs,
+                        concurrent_gb=self.checkpoint_config.restore_concurrent_gb,
+                    )
 
-            self.state = None
-            self.state = jax.device_put(self.host_state, self.state_sharding)
-            self.host_state = jax.device_put(self.state, self.host_sharding)
+            if not use_streamed_restore:
+                if do_not_load_opt_state:
+                    loaded = jax.device_put(self.host_state, warm_purge(self.state_sharding))
+                    self.state = self.state._replace(
+                        **{
+                            field: getattr(loaded, field)
+                            for field in self.state._fields
+                            if field not in warm_keep_fields
+                        }
+                    )
+                    self.host_state = None
+                else:
+                    staged_state = self.state = None
+                    self.state = jax.device_put(self.host_state, self.state_sharding)
+                    self.host_state = jax.device_put(self.state, self.host_sharding)
 
             if mask:
                 axes_sizes = {}
@@ -1245,8 +1461,23 @@ class Trainer(Config):
                 )
 
                 _, treedef = jax.tree.flatten(self.state_shape)
-                axes = jax.tree.unflatten(treedef, jax.tree.flatten(axes)[0])
-                srcs = jax.tree.unflatten(treedef, jax.tree.flatten(srcs)[0])
+                keep = [
+                    len(jax.tree.leaves(node)) > 0
+                    for node in jax.tree.leaves(
+                        self.state_shape, is_leaf=lambda x: isinstance(x, Parameter)
+                    )
+                ]
+
+                def _align_to_state(tree):
+                    kept = [
+                        leaf
+                        for leaf, keep_leaf in zip(jax.tree.leaves(tree), keep, strict=True)
+                        if keep_leaf
+                    ]
+                    return jax.tree.unflatten(treedef, kept)
+
+                axes = _align_to_state(axes)
+                srcs = _align_to_state(srcs)
                 self.state = checkpointing_load.broadcast_replicated(
                     self.state, axes, srcs, self.mesh
                 )
@@ -1257,6 +1488,13 @@ class Trainer(Config):
 
         if self.checkpoint_config.verify_checksums:
             checksum_dict = self.checksum_dict()
+            for expected in independently_verified.values():
+                checksum.check_internal_consistency(
+                    checksum_dict, "restored state", names=set(expected)
+                )
+                for name, value in expected.items():
+                    if checksum_dict["global_checksums"][name] != value:
+                        raise ValueError(f"Restored destination checksum mismatch for {name}")
 
         for i, (checkpoint_path, partial_host_state) in enumerate(loads.items()):
             restored_fields = set()
@@ -1298,8 +1536,13 @@ class Trainer(Config):
             if self.checkpoint_config.verify_checksums:
                 checksums_file = f"{checkpoint_path}/checksums.0.json"
                 try:
-                    if checksum.compare_checksum_dicts(
-                        checksums_file, checksum_dict, rename, names=names
+                    verified = independently_verified.get(checkpoint_path, {})
+                    if (verified and not names) or checksum.compare_checksum_dicts(
+                        checksums_file,
+                        checksum_dict,
+                        rename,
+                        names=names,
+                        allow_saved_replica_inconsistency=True,
                     ):
                         rank_logger.info("Checkpoint checksums match%s", extra0)
                 except FileNotFoundError:
@@ -1325,25 +1568,59 @@ class Trainer(Config):
 
             step = self.state[0].step if isinstance(self.state, list) else self.state.step
             step = step.item()
+            first_step = step
             saved_periodic = False
-            for soft_step in itertools.count():
-                if self.max_steps is not None and step > self.max_steps:
-                    rank_logger.info(f"Step limit reached ({self.max_steps=})")
-                    break
 
-                if self.max_samples is not None and self.elapsed_samples > self.max_samples:
-                    rank_logger.info(f"Step limit reached ({self.max_samples=})")
-                    break
+            dispatched_samples = self.elapsed_samples
+            prev_metrics_ready_time = 0.0
 
+            def is_eval_step(step):
+                return (self.eval_every_n > 0 and step % self.eval_every_n == 0 and step > 0) or (
+                    self.max_steps is not None and step == self.max_steps and self.evals
+                )
+
+            def step_reads_model_state(soft_step):
+                return bool(self.checkpoint_config.should_save(soft_step)) or bool(
+                    is_eval_step(first_step + soft_step)
+                )
+
+            def process_after_next_dispatch(soft_step):
+                return self.overlap_step_host_work and not step_reads_model_state(soft_step)
+
+            def stop_reason(num_steps_awaiting_processing):
+                if (
+                    self.max_steps is not None
+                    and step + num_steps_awaiting_processing > self.max_steps
+                ):
+                    return f"{self.max_steps=}"
+                if self.max_samples is not None and dispatched_samples > self.max_samples:
+                    return f"{self.max_samples=}"
+                return None
+
+            def dispatch_step_to_device(soft_step):
+                nonlocal dispatched_samples
                 next_data_batch_start = time.perf_counter()
-                batch = self.next_data_batch()
+                batch = self.next_data_batch_or_end()
+                if batch is None:
+                    return None
                 next_data_batch_time = time.perf_counter() - next_data_batch_start
-                lr = self.lr_schedule_in_samples(self.elapsed_samples, self.batch_size)
+                lr = self.lr_schedule_in_samples(dispatched_samples, self.batch_size)
 
-                if ctx.rank == ctx.world_size - 1:
-                    compute_step_start = time.perf_counter()
+                compute_step_start = time.perf_counter()
                 self.state, metrics, extras = self.update_jit(self.state, batch, lr)
+                del extras
+                dispatched_samples += self.batch_size
 
+                if self.overlap_step_host_work and "valid_step" not in metrics:
+                    metrics = {
+                        k: jax.device_put(v, v.sharding.with_memory_kind("pinned_host"))
+                        for k, v in metrics.items()
+                    }
+
+                return metrics, compute_step_start, next_data_batch_time, soft_step
+
+            def process_step_results(metrics, compute_step_start, next_data_batch_time, soft_step):
+                nonlocal step, saved_periodic, prev_metrics_ready_time
                 if "valid_step" in metrics:
                     valid_step = metrics["valid_step"].item()
                 elif ctx.rank == ctx.world_size - 1:
@@ -1355,12 +1632,11 @@ class Trainer(Config):
                     valid_step = valid_step.item()
 
                 self.elapsed_samples += self.batch_size
-                del extras
+                assert self.elapsed_samples == dispatched_samples or not step_reads_model_state(
+                    soft_step
+                )
 
-                is_eval_step = (
-                    self.eval_every_n > 0 and step % self.eval_every_n == 0 and step > 0
-                ) or (self.max_steps is not None and step == self.max_steps and self.evals)
-                if is_eval_step:
+                if is_eval_step(step):
                     eval_metrics = self.eval(soft_step)
                     metrics.update(eval_metrics)
 
@@ -1369,8 +1645,12 @@ class Trainer(Config):
                 casted_vis_metrics = {}
 
                 if ctx.rank == ctx.world_size - 1:
+                    now = time.perf_counter()
                     metrics["next_data_batch_time"] = next_data_batch_time
-                    metrics["gpu_step_time"] = time.perf_counter() - compute_step_start
+                    metrics["gpu_step_time"] = now - max(
+                        compute_step_start, prev_metrics_ready_time
+                    )
+                    prev_metrics_ready_time = now
                     metrics = self.handle_metrics(soft_step, metrics)
                 else:
                     metrics.clear()
@@ -1386,6 +1666,7 @@ class Trainer(Config):
 
                 if driver_cmd == DriverMessage.SAVE_CHECKPOINT_ASAP:
                     rank_logger.info("Driver requested emergency checkpoint")
+                    self.elapsed_samples = dispatched_samples
                     self.save_checkpoint(blocking=True)
                     ctx.on_completed("Emergency checkpoint saved")
                     raise RuntimeError("Exiting after emergency checkpoint saved")
@@ -1400,11 +1681,96 @@ class Trainer(Config):
 
                 step += 1
 
+            awaiting_processing = None
+            for soft_step in itertools.count():
+                self.before_stop_check(soft_step)
+                reason = stop_reason(int(awaiting_processing is not None))
+                if reason is not None:
+                    break
+                dispatched = dispatch_step_to_device(soft_step)
+                if awaiting_processing is not None:
+                    process_step_results(*awaiting_processing)
+                    awaiting_processing = None
+                if dispatched is None:
+                    self.max_steps = step - 1
+                    reason = f"{self.max_steps=}"
+                    break
+                if process_after_next_dispatch(soft_step):
+                    awaiting_processing = dispatched
+                else:
+                    process_step_results(*dispatched)
+            if awaiting_processing is not None:
+                process_step_results(*awaiting_processing)
+            rank_logger.info(f"Step limit reached ({reason})")
+
             if self.checkpoint_config.save_final_checkpoint and not saved_periodic:
                 self.save_checkpoint()
 
         checkpointing.wait_until_finished()
+        self._wait_for_o2_checkpoint_uploads(ctx)
         ctx.on_step({}, metrics_utils.pop())
+
+    def _wait_for_o2_checkpoint_uploads(self, ctx: TrainerContext) -> None:
+        checkpoint_dir = self.checkpoint_config.checkpoint_dir
+        if checkpoint_o2.o2_root(checkpoint_dir) is None:
+            return
+        uploader = getattr(self, "_o2_checkpoint_uploader", None)
+        wait_secs = checkpoint_o2.end_of_run_wait_secs(checkpoint_dir)
+        rank_logger.info("Waiting up to %.0fs for checkpoint uploads to O2", wait_secs)
+        deadline = time.monotonic() + wait_secs
+        while True:
+            round_secs = min(_O2_UPLOAD_HEARTBEAT_SECS, max(0.0, deadline - time.monotonic()))
+            done = uploader is None or uploader.wait(round_secs)
+            flags = np.asarray(
+                multihost_utils.process_allgather(
+                    np.array([done, time.monotonic() > deadline], dtype=np.int32)
+                )
+            ).reshape(-1, 2)
+            if flags[:, 0].all():
+                return
+            if flags[:, 1].any():
+                unfinished = [] if uploader is None else uploader.unfinished()
+                for upload in unfinished:
+                    rank_logger.error(
+                        "Checkpoint %s was not uploaded to %s within %.0fs of the end of the "
+                        "run; it stays on the filesystem",
+                        upload.local_path,
+                        upload.url,
+                        wait_secs,
+                    )
+                if not unfinished:
+                    rank_logger.error(
+                        "Checkpoint uploads to O2 did not finish on every process within "
+                        "%.0fs of the end of the run; what was not uploaded stays on the "
+                        "filesystem",
+                        wait_secs,
+                    )
+                return
+            driver_cmd = ctx.on_step({}, {})
+            if driver_cmd == DriverMessage.SAVE_CHECKPOINT_ASAP:
+                ctx.on_completed("Emergency checkpoint saved")
+                raise RuntimeError("Exiting after emergency checkpoint saved")
+            if driver_cmd == DriverMessage.TERMINATE:
+                sys.exit(0)
+
+    def stops_at_reader_end(self) -> bool:
+        return False
+
+    def next_data_batch_or_end(self):
+        if not self.stops_at_reader_end():
+            return self.next_data_batch()
+        try:
+            batch = self.next_data_batch()
+        except StopIteration:
+            batch = None
+        ran_out = multihost_utils.process_allgather(np.array([batch is None], dtype=np.int32))
+        if np.any(ran_out):
+            rank_logger.info("A reader ran out of data before max_steps=%s", self.max_steps)
+            return None
+        return batch
+
+    def before_stop_check(self, soft_step: int) -> None:
+        pass
 
     def handle_profiler(self, soft_step: int, block_tensor: jax.Array) -> None:
         if self.jax_profile and jax.process_index() == self.jax_profile_rank:
@@ -1430,20 +1796,19 @@ class Trainer(Config):
         mfu = self.model_config.compute_mfu(num_seq_per_sec_per_device)
         tflops = self.model_config.compute_tflops(num_seq_per_sec_per_device)
 
+        etas: list[float] = []
+        fractions: list[float] = []
         if self.max_steps is not None:
-            eta = (self.max_steps - self.prev_step) * step_time / 3600
-            metrics["finished_percent"] = int(metrics["step"]) / self.max_steps
-        elif self.max_samples is not None:
-            eta = (
-                (self.max_samples - self.elapsed_samples)
-                / float(metrics["examples_per_batch"])
-                * step_time
-                / 3600
+            etas.append((self.max_steps - self.prev_step) * step_time / 3600)
+            fractions.append(int(metrics["step"]) / self.max_steps)
+        if self.max_samples is not None:
+            remaining_steps = (self.max_samples - self.elapsed_samples) / float(
+                metrics["examples_per_batch"]
             )
-            metrics["finished_percent"] = self.elapsed_samples / self.max_samples
-        else:
-            eta = -1
-            metrics["finished_percent"] = -1
+            etas.append(remaining_steps * step_time / 3600)
+            fractions.append(self.elapsed_samples / self.max_samples)
+        eta = min(etas) if etas else -1
+        metrics["finished_percent"] = max(fractions) if fractions else -1
         self.prev_step = int(metrics["step"])
 
         metrics["soft_step"] = soft_step

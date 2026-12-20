@@ -1,17 +1,17 @@
 use crate::clients::engagement_counts_client::EngagementCountsClient;
-use crate::models::candidate::{CandidateHelpers, PostCandidate};
+use crate::models::candidate::{CandidateHelpers, PostCandidate, PostEngagementCounts};
 use crate::models::query::ScoredPostsQuery;
-use crate::params::{ColdStartFollowerCap, EnableEngagementCountsHydration, EnableViewerColdStart};
-use crate::scorers::author_cold_start::cold_start_base_eligible;
+use crate::params::{EnableEngagementCountsHydration, EnableExtendedPostEngagementCounts};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tonic::async_trait;
 use tracing::warn;
+use xai_candidate_pipeline::candidate_pipeline::PipelineStage;
 use xai_candidate_pipeline::component_library::utils::{
     build_moka_cache, MokaCache, MokaCacheConfig,
 };
-use xai_candidate_pipeline::hydrator::{CacheStore, CachedHydrator};
+use xai_candidate_pipeline::hydrator::{CacheStore, CachedFetch, TwoPhaseHydrator};
 use xai_proto::engagement_counter::EngagementCounts;
 
 #[derive(Clone, Debug, Default)]
@@ -21,43 +21,38 @@ pub struct CachedCounts {
     repost_count: Option<i64>,
     quote_count: Option<i64>,
     view_count: Option<u64>,
+    view_count_on_home: Option<u64>,
     bookmark_count: Option<i64>,
+    extended: Option<Arc<PostEngagementCounts>>,
 }
 
 impl CachedCounts {
-    fn from_proto(c: &EngagementCounts) -> Self {
+    fn from_proto(c: &EngagementCounts, extended_counts: bool) -> Self {
         Self {
             fav_count: Some(c.fav_count as i64),
             reply_count: Some(c.reply_count as i64),
             repost_count: Some(c.retweet_count as i64),
             quote_count: Some(c.quote_count as i64),
             view_count: Some(c.view_count),
+            view_count_on_home: Some(c.view_count_on_home),
             bookmark_count: Some(c.bookmark_count as i64),
+            extended: extended_counts.then(|| {
+                Arc::new(PostEngagementCounts {
+                    not_interested_count: c.not_interested_count,
+                    linger_lt10s_count: c.linger_lt10s_count,
+                    linger_10_30s_count: c.linger_10_30s_count,
+                    linger_30_60s_count: c.linger_30_60s_count,
+                    linger_60_120s_count: c.linger_60_120s_count,
+                    linger_2_5min_count: c.linger_2_5min_count,
+                    linger_5min_plus_count: c.linger_5min_plus_count,
+                    video_quality_view_count: c.video_quality_view_count,
+                    share_count: c.share_count,
+                    report_count: c.server_report_count,
+                    click_count: c.click_count,
+                    view_count_on_home: c.view_count_on_home,
+                })
+            }),
         }
-    }
-
-    fn to_candidate(&self) -> PostCandidate {
-        PostCandidate {
-            fav_count: self.fav_count,
-            reply_count: self.reply_count,
-            repost_count: self.repost_count,
-            quote_count: self.quote_count,
-            view_count: self.view_count,
-            bookmark_count: self.bookmark_count,
-            ..Default::default()
-        }
-    }
-}
-
-fn preserve_counts(c: &PostCandidate) -> PostCandidate {
-    PostCandidate {
-        fav_count: c.fav_count,
-        reply_count: c.reply_count,
-        repost_count: c.repost_count,
-        quote_count: c.quote_count,
-        view_count: c.view_count,
-        bookmark_count: c.bookmark_count,
-        ..Default::default()
     }
 }
 
@@ -77,54 +72,83 @@ impl EngagementCountsHydrator {
 }
 
 #[async_trait]
-impl CachedHydrator<ScoredPostsQuery, PostCandidate> for EngagementCountsHydrator {
-    type CacheKey = u64;
-    type CacheValue = CachedCounts;
+impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for EngagementCountsHydrator {
+    type Fetched = Vec<Option<CachedCounts>>;
 
     fn enable(&self, query: &ScoredPostsQuery) -> bool {
-        query.params.get(EnableViewerColdStart)
-            || (!query.has_cached_posts
-                && (query.params.get(EnableEngagementCountsHydration) || query.is_shadow_traffic))
+        query.params.get(EnableEngagementCountsHydration) || query.is_shadow_traffic
     }
 
-    fn cache_store(&self) -> &dyn CacheStore<Self::CacheKey, Self::CacheValue> {
-        &self.cache
-    }
-
-    fn cache_key(&self, candidate: &PostCandidate) -> Self::CacheKey {
-        candidate.get_original_tweet_id()
-    }
-
-    fn cache_value(&self, hydrated: &PostCandidate) -> Self::CacheValue {
-        CachedCounts {
-            fav_count: hydrated.fav_count,
-            reply_count: hydrated.reply_count,
-            repost_count: hydrated.repost_count,
-            quote_count: hydrated.quote_count,
-            view_count: hydrated.view_count,
-            bookmark_count: hydrated.bookmark_count,
-        }
-    }
-
-    fn hydrate_from_cache(&self, value: Self::CacheValue) -> PostCandidate {
-        value.to_candidate()
-    }
-
-    async fn hydrate_from_client(
+    async fn fetch(
         &self,
         query: &ScoredPostsQuery,
         candidates: &[PostCandidate],
-    ) -> Vec<Result<PostCandidate, String>> {
-        let follower_cap = query.params.get(ColdStartFollowerCap);
-        let fetch_counts = |c: &PostCandidate| {
-            !query.has_cached_posts || cold_start_base_eligible(c, follower_cap)
-        };
+    ) -> Result<Vec<Option<CachedCounts>>, String> {
+        self.fetch_cached(query, candidates, PipelineStage::Hydrator)
+            .await
+    }
 
-        let mut unique_ids: Vec<u64> = candidates
-            .iter()
-            .filter(|c| fetch_counts(c))
-            .map(|c| c.get_original_tweet_id())
-            .collect();
+    async fn fetch_for_stage(
+        &self,
+        query: &ScoredPostsQuery,
+        candidates: &[PostCandidate],
+        stage: PipelineStage,
+    ) -> Result<Vec<Option<CachedCounts>>, String> {
+        self.fetch_cached(query, candidates, stage).await
+    }
+
+    fn apply(
+        &self,
+        _query: &ScoredPostsQuery,
+        candidates: &mut [PostCandidate],
+        values: Vec<Option<CachedCounts>>,
+    ) {
+        for (candidate, value) in candidates.iter_mut().zip(values) {
+            if let Some(value) = value {
+                candidate.fav_count = value.fav_count;
+                candidate.reply_count = value.reply_count;
+                candidate.repost_count = value.repost_count;
+                candidate.quote_count = value.quote_count;
+                candidate.view_count = value.view_count;
+                candidate.view_count_on_home = value.view_count_on_home;
+                candidate.bookmark_count = value.bookmark_count;
+                candidate.post_engagement_counts = value.extended;
+            }
+        }
+    }
+
+    fn merge(&self, candidate: &mut PostCandidate, hydrated: PostCandidate) {
+        candidate.fav_count = hydrated.fav_count;
+        candidate.reply_count = hydrated.reply_count;
+        candidate.repost_count = hydrated.repost_count;
+        candidate.quote_count = hydrated.quote_count;
+        candidate.view_count = hydrated.view_count;
+        candidate.view_count_on_home = hydrated.view_count_on_home;
+        candidate.bookmark_count = hydrated.bookmark_count;
+        candidate.post_engagement_counts = hydrated.post_engagement_counts;
+    }
+}
+
+#[async_trait]
+impl CachedFetch<ScoredPostsQuery, PostCandidate> for EngagementCountsHydrator {
+    type CacheKey = u64;
+    type Value = CachedCounts;
+
+    fn cache_store(&self) -> &dyn CacheStore<u64, CachedCounts> {
+        &self.cache
+    }
+
+    fn cache_key(&self, _query: &ScoredPostsQuery, candidate: &PostCandidate) -> u64 {
+        candidate.get_original_tweet_id()
+    }
+
+    async fn fetch_values(
+        &self,
+        query: &ScoredPostsQuery,
+        misses: &[&PostCandidate],
+    ) -> Vec<Option<CachedCounts>> {
+        let extended_counts = query.params.get(EnableExtendedPostEngagementCounts);
+        let mut unique_ids: Vec<u64> = misses.iter().map(|c| c.get_original_tweet_id()).collect();
         unique_ids.sort_unstable();
         unique_ids.dedup();
 
@@ -140,27 +164,17 @@ impl CachedHydrator<ScoredPostsQuery, PostCandidate> for EngagementCountsHydrato
                 })
         };
 
-        candidates
+        misses
             .iter()
             .map(|c| {
-                if !fetch_counts(c) {
-                    return Ok(preserve_counts(c));
-                }
-                match counts.get(&c.get_original_tweet_id()) {
-                    Some(proto) => Ok(CachedCounts::from_proto(proto).to_candidate()),
-                    None => Ok(CachedCounts::default().to_candidate()),
-                }
+                Some(
+                    counts
+                        .get(&c.get_original_tweet_id())
+                        .map(|counts| CachedCounts::from_proto(counts, extended_counts))
+                        .unwrap_or_default(),
+                )
             })
             .collect()
-    }
-
-    fn update(&self, candidate: &mut PostCandidate, hydrated: PostCandidate) {
-        candidate.fav_count = hydrated.fav_count;
-        candidate.reply_count = hydrated.reply_count;
-        candidate.repost_count = hydrated.repost_count;
-        candidate.quote_count = hydrated.quote_count;
-        candidate.view_count = hydrated.view_count;
-        candidate.bookmark_count = hydrated.bookmark_count;
     }
 }
 
@@ -171,8 +185,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const COUNTS: &str = "rust_home_mixer_enable_engagement_counts_hydration";
-    const COLD_START: &str = "rust_home_mixer_enable_viewer_cold_start_boost";
-    const CAP: &str = "rust_home_mixer_cold_start_follower_cap";
 
     fn query(has_cached_posts: bool, flags: &[(&str, &str)]) -> ScoredPostsQuery {
         let mut query = ScoredPostsQuery {
@@ -212,63 +224,129 @@ mod tests {
     async fn enable_matrix() {
         let h = hydrator(HashMap::new()).await;
         assert!(h.enable(&query(false, &[(COUNTS, "true")])));
-        assert!(h.enable(&query(false, &[(COLD_START, "true"), (COUNTS, "false")])));
-        assert!(h.enable(&query(true, &[(COLD_START, "true")])));
-        assert!(!h.enable(&query(true, &[(COUNTS, "true"), (COLD_START, "false")])));
-        assert!(!h.enable(&query(false, &[(COUNTS, "false"), (COLD_START, "false")])));
-        assert!(!h.enable(&query(true, &[(COUNTS, "false"), (COLD_START, "false")])));
+        assert!(h.enable(&query(true, &[(COUNTS, "true")])));
+        assert!(!h.enable(&query(false, &[(COUNTS, "false")])));
+        assert!(!h.enable(&query(true, &[(COUNTS, "false")])));
+        let mut shadow = query(true, &[(COUNTS, "false")]);
+        shadow.is_shadow_traffic = true;
+        assert!(h.enable(&shadow));
     }
 
     #[tokio::test]
     async fn no_cached_posts_hydrates_all() {
-        let h = hydrator(view_counts(&[(20, 7)])).await;
-        let candidates = vec![PostCandidate {
+        let h = hydrator(HashMap::from([(
+            20,
+            EngagementCounts {
+                view_count: 7,
+                view_count_on_home: 3,
+                ..Default::default()
+            },
+        )]))
+        .await;
+        let candidates = [PostCandidate {
             tweet_id: 20,
             author_id: 2,
             author_followers_count: Some(5000),
             view_count: Some(999),
             ..Default::default()
         }];
-        let q = query(false, &[(COUNTS, "true"), (CAP, "1000")]);
-        let result = h.hydrate_from_client(&q, &candidates).await;
+        let q = query(false, &[(COUNTS, "true")]);
+        let misses: Vec<&PostCandidate> = candidates.iter().collect();
+        let result = h.fetch_values(&q, &misses).await;
         assert_eq!(result[0].as_ref().unwrap().view_count, Some(7));
+        assert_eq!(result[0].as_ref().unwrap().view_count_on_home, Some(3));
     }
 
     #[tokio::test]
-    async fn author_cold_start_on_cached_posts_refreshes_eligible_and_preserves_ineligible() {
-        let h = hydrator(view_counts(&[(10, 5)])).await;
-        let candidates = vec![
+    async fn cached_posts_refetch_all_candidates() {
+        let h = hydrator(view_counts(&[(10, 5), (20, 6), (30, 7)])).await;
+        let candidates = [
             PostCandidate {
                 tweet_id: 10,
-                author_id: 1,
                 author_followers_count: Some(100),
                 view_count: Some(999),
                 ..Default::default()
             },
             PostCandidate {
                 tweet_id: 20,
-                author_id: 2,
                 author_followers_count: Some(5000),
                 view_count: Some(999),
                 ..Default::default()
             },
             PostCandidate {
                 tweet_id: 30,
-                author_id: 3,
-                author_followers_count: Some(100),
                 in_reply_to_tweet_id: Some(1),
                 view_count: Some(888),
                 ..Default::default()
             },
         ];
-        let q = query(
-            true,
-            &[(COLD_START, "true"), (COUNTS, "true"), (CAP, "1000")],
-        );
-        let result = h.hydrate_from_client(&q, &candidates).await;
-        assert_eq!(result[0].as_ref().unwrap().view_count, Some(5));
-        assert_eq!(result[1].as_ref().unwrap().view_count, Some(999));
-        assert_eq!(result[2].as_ref().unwrap().view_count, Some(888));
+        let q = query(true, &[(COUNTS, "true")]);
+        let misses: Vec<&PostCandidate> = candidates.iter().collect();
+        let result = h.fetch_values(&q, &misses).await;
+        let views: Vec<_> = result
+            .iter()
+            .map(|r| r.as_ref().unwrap().view_count)
+            .collect();
+        assert_eq!(views, vec![Some(5), Some(6), Some(7)]);
+    }
+
+    #[tokio::test]
+    async fn extended_counts_reach_tweet_info_only_when_enabled() {
+        let h = hydrator(HashMap::from([(
+            10,
+            EngagementCounts {
+                not_interested_count: 101,
+                linger_lt10s_count: 102,
+                linger_10_30s_count: 103,
+                linger_30_60s_count: 104,
+                linger_60_120s_count: 105,
+                linger_2_5min_count: 106,
+                linger_5min_plus_count: 107,
+                video_quality_view_count: 108,
+                share_count: 109,
+                server_report_count: 110,
+                click_count: 111,
+                view_count_on_home: 112,
+                ..Default::default()
+            },
+        )]))
+        .await;
+        let candidate = PostCandidate {
+            tweet_id: 10,
+            ..Default::default()
+        };
+        let enabled: [u64; 12] = std::array::from_fn(|i| 101 + i as u64);
+        for (flag, expected) in [("true", enabled), ("false", [0; 12])] {
+            let q = query(
+                false,
+                &[
+                    (COUNTS, "true"),
+                    (
+                        "rust_home_mixer_enable_extended_post_engagement_counts",
+                        flag,
+                    ),
+                ],
+            );
+            let values = h.fetch_values(&q, &[&candidate]).await;
+            let mut hydrated = [candidate.clone()];
+            h.apply(&q, &mut hydrated, values);
+            let info = hydrated[0].as_tweet_info(false, true);
+            let sent = [
+                info.not_interested_count,
+                info.linger_lt10s_count,
+                info.linger_10_30s_count,
+                info.linger_30_60s_count,
+                info.linger_60_120s_count,
+                info.linger_2_5min_count,
+                info.linger_5min_plus_count,
+                info.video_quality_view_count,
+                info.share_count,
+                info.report_count,
+                info.click_count,
+                info.view_count_on_home,
+            ];
+            assert_eq!(sent, expected, "extended counts {flag}");
+        }
     }
 
     #[derive(Default)]
@@ -292,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_cold_start_serves_repeat_from_moka_cache() {
+    async fn repeat_hydration_served_from_moka_cache() {
         let client = Arc::new(CountingClient {
             counts: view_counts(&[(10, 5)]),
             calls: AtomicUsize::new(0),
@@ -304,7 +382,7 @@ mod tests {
             author_followers_count: Some(100),
             ..Default::default()
         }];
-        let q = query(true, &[(COLD_START, "true"), (CAP, "1000")]);
+        let q = query(true, &[]);
 
         let first = xai_candidate_pipeline::hydrator::Hydrator::hydrate(&h, &q, &candidates).await;
         let second = xai_candidate_pipeline::hydrator::Hydrator::hydrate(&h, &q, &candidates).await;

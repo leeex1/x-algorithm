@@ -3,6 +3,7 @@
 import concurrent.futures
 import json
 import logging
+import math
 import mmap
 import multiprocessing
 import os
@@ -15,6 +16,7 @@ import time
 import typing
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 from typing import Any, Generic, Protocol, TypeVar, Union, final
 
 import haiku as hk
@@ -44,9 +46,10 @@ from xrex.data.parquet_recsys import (
     PhoenixDataset,
 )
 from xrex.data.recsys import recsys_batch
-from xrex.data.recsys.recsys_batch import RecsysFeaturesBatch
-from xrex.data.recsys.sequence_packing import pack_batch
-from xrex.data.retrieval_dataset import RetrievalDataset
+from xrex.data.recsys.ads_late_window import compose_late_engagement_log_probs
+from xrex.data.recsys.recsys_batch import TWITTER_EPOCH_MS, RecsysFeaturesBatch
+from xrex.data.recsys.sequence_packing import compact_candidate_layout, pack_batch
+from xrex.data.retrieval_dataset import PHOENIX_INDEX_BASE, RetrievalDataset
 from xrex.inference import debug_logger, service_registry
 from xrex.inference.h2d import (
     EmbeddingSlices,
@@ -60,12 +63,26 @@ from xrex.inference.h2d import (
     parallel_copyto,
     prefault_memmap,
 )
+from xrex.inference.int8_post_table import (
+    quantize_post_table as _quantize_post_table,
+)
 from xrex.inference.metrics import MetricsPublisher, get_metrics_publisher
 from xrex.inference.status_server import StatusServer, StatusServerConfig
 from xrex.models.model_utils import Parameter, unwrap_tree
+from xrex.models.page_rl import PageDecodeInputs
 from xrex.models.recsys_embedding import RecsysEmbeddings
-from xrex.models.recsys_model import RecsysAggregatedModelConfig
+from xrex.models.recsys_model import (
+    RecsysAggregatedModelConfig,
+    cread_decode_from_request_enabled,
+    cread_request_decode_avals,
+)
 from xrex.models.sharding_context import make_legacy_sharding_context
+from xrex.models.topic_categories import (
+    NUM_TOPIC_INT32S,
+    TOPIC_ID_TO_BITS,
+    bitmaps_to_int32_array,
+    topic_ids_to_bitmap,
+)
 from xrex.train.embedding_loader import load_embedding_table
 from xrex.train.misc import PostEmbeddings, RecsysInferenceState
 from xrex.train.trainer import Trainer
@@ -76,11 +93,22 @@ from xrex.train.trainer_recsys import (
 )
 from xrex.utils import ocdbt
 from xrex.utils.aot import JittedOrCompiled
+from xrex.utils.gpu import schedulable_cpus
 from xrex.utils.log_timer import Timer
 from xrex.utils.profiler import start_trace, stop_trace
 from xrex.utils.utils import get_peak_bytes_in_use
 
 logger = logging.getLogger(__name__)
+
+_TOPIC_PARQUET_DIR = str(PHOENIX_INDEX_BASE / "post_creation_snapshots_topic")
+_TOPIC_PARQUET_PATHS: dict[int, str] = {
+    0: f"{_TOPIC_PARQUET_DIR}/1fav_topic_1day.parquet",
+    1: f"{_TOPIC_PARQUET_DIR}/1fav_topic_option_1_1day.parquet",
+    2: f"{_TOPIC_PARQUET_DIR}/1fav_topic_option_2_1day.parquet",
+    3: f"{_TOPIC_PARQUET_DIR}/1fav_topic_option_3_1day.parquet",
+    4: f"{_TOPIC_PARQUET_DIR}/1fav_topic_option_4_1day.parquet",
+    5: f"{_TOPIC_PARQUET_DIR}/1fav_topic_option_5_1day.parquet",
+}
 
 
 def get_model_checkpoint_timestamp(ctx):
@@ -120,9 +148,12 @@ MAX_INFLIGHT_COPY_PORT_PROBES = 4
 
 
 def _resolve_copy_url_to_http(copy_url: str) -> str:
+    scheme = "http"
+    if "://" in copy_url:
+        scheme, copy_url = copy_url.split("://", 1)
     name, port = copy_url.split(":")
     addr_info = socket.getaddrinfo(name, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
-    return ",".join(f"http://{x[4][0]}:{port}" for x in addr_info)
+    return ",".join(f"{scheme}://{x[4][0]}:{port}" for x in addr_info)
 
 
 _SHM_WEIGHTS_PATH = "/dev/shm/model_weights.bin"
@@ -160,6 +191,29 @@ def _process_start_time_epoch() -> float | None:
             return None
         return btime + starttime_ticks / clk_tck
     except (OSError, ValueError, IndexError):
+        return None
+
+
+_malloc_trim_fn: Any = None
+
+
+def _glibc_malloc_trim() -> tuple[bool, float] | None:
+    global _malloc_trim_fn
+    if _malloc_trim_fn is False:
+        return None
+    try:
+        if _malloc_trim_fn is None:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            _malloc_trim_fn = libc.malloc_trim
+            _malloc_trim_fn.argtypes = [ctypes.c_size_t]
+            _malloc_trim_fn.restype = ctypes.c_int
+        t0 = time.time()
+        released = _malloc_trim_fn(0)
+        return bool(released), time.time() - t0
+    except Exception:
+        _malloc_trim_fn = False
         return None
 
 
@@ -462,6 +516,14 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
 
     inference_batch_size_buckets: tuple[int, ...] = ()
 
+    seqpack_packed_len_fractions: list[float] = field(default_factory=list)
+
+    seqpack_packed_len_buckets: list[int] = field(default_factory=list)
+
+    dense_candidate_len_buckets: list[int] = field(default_factory=list)
+
+    seqpack_compact_outer_candidates: bool = False
+
     history_seq_len: int = 1000
     candidate_seq_len: int = 1400
 
@@ -475,11 +537,10 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
     readiness_port: int | None = None
     max_inflight_requests: int = 4096
 
-    sid_endpoint: str | None = None
-
     channel_size: int = 2048
     enqueue_timeout_ms: int = 1000
     queue_max_staleness_ms: int = 1200
+    queue_batch_wait_ms: float = 0.0
 
     enable_deadline_admission: bool = False
     deadline_margin_ms: float = 30.0
@@ -489,8 +550,12 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
     _service_timer: Timer | None = field(default=None, init=False)
     use_pipelining: bool = True
     embedding_gather_threads: int = 16
-    use_pinned_d2h: bool = False
+    use_pinned_d2h: bool = True
     pinned_d2h_num_buffers: int = 3
+
+    enable_bloom_filter: bool = False
+
+    sid_endpoint: str | None = None
 
     log_rotate: bool = False
     log_rotate_max_bytes: int = 3 * 1024 * 1024 * 1024
@@ -508,6 +573,8 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
     )
 
     _last_observed_reload_trigger: int = field(default=0, init=False)
+    reload_trigger_poll_interval_s: float = 0.0
+    _last_reload_trigger_poll: float = field(default=0.0, init=False)
 
     _reload_probe_executor: concurrent.futures.ThreadPoolExecutor | None = field(
         default=None, init=False
@@ -554,6 +621,78 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
         if not self.inference_batch_size_buckets:
             return (self.inference_batch_size,)
         return tuple(sorted(set(self.inference_batch_size_buckets)))
+
+    @property
+    def compact_candidate_slots(self) -> bool:
+        return bool(self.using_seqpack and self.seqpack_packed_len_fractions)
+
+    def full_packed_seq_len(self, bs: int) -> int:
+        mc = self.model_config
+        bs_per_device = bs // self.parallel_config.num_devices_per_process
+        return bs_per_device * (
+            mc.num_user_prefix_tokens + self.history_seq_len + self.candidate_seq_len
+        )
+
+    def packed_seq_lens(self, bs: int) -> tuple[int, ...]:
+        full = self.full_packed_seq_len(bs)
+        if not self.compact_candidate_slots:
+            return (full,)
+        rung_buckets = set(self.seqpack_packed_len_buckets) or {max(self.sorted_buckets)}
+        if unknown := rung_buckets - set(self.sorted_buckets):
+            raise ValueError(
+                f"seqpack_packed_len_buckets {sorted(unknown)} are not buckets {self.sorted_buckets}"
+            )
+        if bs not in rung_buckets:
+            return (full,)
+        block = self._seqpack_block_size
+        lens = {full}
+        compact_outer = (
+            self.seqpack_compact_outer_candidates
+            and bs // self.parallel_config.num_devices_per_process == 1
+        )
+        for frac in self.seqpack_packed_len_fractions:
+            n = int(math.ceil(full * float(frac) / block)) * block
+            if compact_outer:
+                history = self.model_config.num_user_prefix_tokens + self.history_seq_len
+                candidates = n - history if n > history + block else n // 2
+                n = history + max(block, candidates // block * block)
+                n = int(math.ceil(n / block)) * block
+            if 0 < n < full:
+                lens.add(n)
+        return tuple(sorted(lens))
+
+    @property
+    def dense_candidate_lens(self) -> tuple[int, ...]:
+        if not self.dense_candidate_len_buckets:
+            return ()
+        if self.using_seqpack:
+            raise ValueError("dense_candidate_len_buckets needs the dense layout, not seqpack")
+        full = int(self.candidate_seq_len)
+        bad = [n for n in self.dense_candidate_len_buckets if not 0 < n < full or n % 128]
+        if bad:
+            raise ValueError(
+                f"dense_candidate_len_buckets {bad} must be multiples of 128 below {full}"
+            )
+        return tuple(sorted({int(n) for n in self.dense_candidate_len_buckets} | {full}))
+
+    def compiled_lens(self, bs: int) -> tuple[int | None, ...]:
+        if self.compact_candidate_slots:
+            return self.packed_seq_lens(bs)
+        return self.dense_candidate_lens or (None,)
+
+    def select_candidate_len(self, used: int) -> int:
+        for n in self.dense_candidate_lens:
+            if used <= n:
+                return n
+        raise ValueError(f"{used} candidates > candidate_seq_len {self.candidate_seq_len}")
+
+    def select_packed_seq_len(self, bs: int, used: int) -> int:
+        for n in self.packed_seq_lens(bs):
+            if used <= n:
+                return n
+        raise ValueError(
+            f"packed row uses {used} tokens > full length {self.full_packed_seq_len(bs)}"
+        )
 
     def select_bucket(self, orig_batch_size: int) -> int:
         buckets = self.sorted_buckets
@@ -607,6 +746,11 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
         )
 
     def _observe_peer_reload_trigger(self) -> bool:
+        if self.reload_trigger_poll_interval_s > 0:
+            now = time.monotonic()
+            if now - self._last_reload_trigger_poll < self.reload_trigger_poll_interval_s:
+                return False
+            self._last_reload_trigger_poll = now
         current = self._read_reload_trigger()
         if current <= self._last_observed_reload_trigger:
             return False
@@ -631,13 +775,16 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
 
     hotswap_stage_rate_limit_gbps: float | None = None
     hotswap_stage_chunk_mib: int = 32
+    hotswap_malloc_trim: bool = True
 
     _emb_table_slots: list[np.ndarray] = field(default_factory=list, init=False)
     _active_emb_slot: int = field(default=0, init=False)
     _standby_emb_prefaulted: bool = field(default=False, init=False)
     _host_state_slots: list[Any] = field(default_factory=list, init=False)
     _active_host_slot: int = field(default=0, init=False)
+    _server_for_hotswap: Any = field(default=None, init=False)
     _reload_requested: threading.Event = field(default_factory=threading.Event, init=False)
+    _hotswap_cycle_inflight: threading.Event = field(default_factory=threading.Event, init=False)
     _swap_ready: threading.Event = field(default_factory=threading.Event, init=False)
     _swap_complete: threading.Event = field(default_factory=threading.Event, init=False)
     _hotswap_stop: threading.Event = field(default_factory=threading.Event, init=False)
@@ -714,6 +861,15 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
     ):
         init_params = t.to_dict()
         init_params.pop("__class")
+        init_params.pop("num_microbatch")
+        init_params.pop("use_async_emb")
+        init_params.pop("use_row_emb")
+        init_params.pop("seqpack_candidate_packing")
+        init_params.pop("overlap_step_host_work")
+        if isinstance(t.model_config, RecsysTwoTowerModelConfig):
+            init_params["model_config"]["user_tower_config"]["model_config"].pop("fp8_gemms")
+        elif isinstance(t.model_config, RecsysAggregatedModelConfig):
+            init_params["model_config"]["model_config"].pop("fp8_gemms")
 
         init_params["inference_batch_size"] = inference_batch_size
         init_params["history_seq_len"] = history_seq_len
@@ -859,17 +1015,19 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                     self.h2d_states[rid] = self.h2d_states[rid]._replace(emb_table=slot0)
                 del old_heap_emb
 
+            t_slot1 = time.time()
             slot1 = create_memmap_emb_table(
                 "/dev/shm/emb_table_standby.dat",
                 emb_table_shape,
                 self.model_config.embedding_dtype,
-                prefault=False,
+                prefault=True,
             )
-            self._standby_emb_prefaulted = False
+            self._standby_emb_prefaulted = True
             logger.info(
-                "[hotswap] Standby emb_table created sparsely (%.2f GiB); page "
-                "prefault deferred to the coordinator thread",
+                "[hotswap] Standby emb_table created and prefaulted (%.2f GiB) "
+                "in %.1fs, before readiness",
                 slot1.nbytes / (1 << 30),
+                time.time() - t_slot1,
             )
         else:
             logger.info(
@@ -1136,10 +1294,6 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
             self._live_pe_meta_plan = []
             self._gpu_pe_slots = [None, None]
 
-    @property
-    def _live_swap_blocked_by_candidate_filters(self) -> bool:
-        return False
-
     def _live_swap_two_tower_supported(self) -> bool:
         assert isinstance(self.state, RecsysInferenceState)
         if self.state.post_embeddings is None or self._pending_post_embeddings is None:
@@ -1150,10 +1304,11 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
         if self._pe_staging_size <= 0:
             logger.info("[hotswap-live] no post_embeddings staging buffer -> drained finalize path")
             return False
-        if self._live_swap_blocked_by_candidate_filters:
-            logger.info(
-                "[hotswap-live] serving-time candidate filters enabled -> drained finalize path"
-            )
+        if getattr(self, "enable_topic_filter", False):
+            logger.info("[hotswap-live] topic filter enabled -> drained finalize path")
+            return False
+        if getattr(self, "enable_bloom_filter", False):
+            logger.info("[hotswap-live] bloom filter enabled -> drained finalize path")
             return False
         return True
 
@@ -1493,6 +1648,24 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
         pe_key = "post_embeddings.embeddings"
         self._spawn_loader_subprocess(emb_table_shape, pe_key)
 
+    def _hotswap_cycle_busy(self) -> bool:
+        return (
+            self._reload_requested.is_set()
+            or self._hotswap_cycle_inflight.is_set()
+            or self._swap_ready.is_set()
+            or self._live_swap_ready.is_set()
+        )
+
+    def _reset_server_reload_request(self) -> None:
+        server = self._server_for_hotswap
+        reset = getattr(server, "reset_reload_request", None) if server is not None else None
+        if reset is None:
+            return
+        try:
+            reset()
+        except Exception as e:
+            logger.warning("[hotswap] reset_reload_request failed: %s", e)
+
     def _abort_hotswap_cycle(self, stage: str, reason: str) -> None:
         logger.warning(
             "[hotswap] Reload cycle aborted at stage=%s (%s); keeping current "
@@ -1511,6 +1684,22 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
         if self.is_multi_worker:
             self._write_reload_done()
         self._hotswap_aborted.set()
+        self._reset_server_reload_request()
+
+    def _malloc_trim_after_swap(self) -> None:
+        if not self.hotswap_malloc_trim:
+            return
+        result = _glibc_malloc_trim()
+        if result is None:
+            self.hotswap_malloc_trim = False
+            logger.warning("[hotswap] malloc_trim unavailable; per-cycle trim disabled")
+            return
+        released, secs = result
+        if self.metrics_publisher is not None:
+            self.metrics_publisher.checkpoint_reload_step_seconds.labels(
+                step="malloc_trim"
+            ).observe(secs)
+        logger.info("[hotswap] malloc_trim(0) released_any=%s in %.3fs", released, secs)
 
     def _coordinator_loop(self) -> None:
         logger.info("[hotswap] Coordinator thread started (subprocess loader).")
@@ -1535,97 +1724,105 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
             if not triggered:
                 continue
 
-            self._reload_requested.clear()
-            logger.info("[hotswap] Coordinator: reload triggered, sending to subprocess.")
-            bg_start = time.time()
-
+            self._hotswap_cycle_inflight.set()
             try:
-                assert self._request_pipe is not None
-                assert self._result_pipe is not None
-                verify_in_subprocess = (
-                    self.checkpoint_config.verify_checksums and self._live_swap_enabled
-                )
-                self._request_pipe.send(
-                    (self.elapsed_samples, self._active_emb_slot, verify_in_subprocess)
-                )
-                result = self._result_pipe.recv()
-            except (BrokenPipeError, EOFError, OSError) as e:
-                self._abort_hotswap_cycle("subprocess_crash", f"subprocess pipe broken: {e}")
-                self._respawn_loader_subprocess()
-                continue
+                self._reload_requested.clear()
+                logger.info("[hotswap] Coordinator: reload triggered, sending to subprocess.")
+                bg_start = time.time()
 
-            bg_elapsed = time.time() - bg_start
-
-            if self.metrics_publisher is not None:
-                self.metrics_publisher.hotswap_background_load_seconds.observe(bg_elapsed)
-                self.metrics_publisher.checkpoint_reload_step_seconds.labels(
-                    step="hotswap_background_load"
-                ).observe(bg_elapsed)
-
-            if result[0] == "error":
-                error_msg = result[1]
-                if "no greater than old prefix" in error_msg:
-                    logger.info("[hotswap] Subprocess: no new checkpoint (%.2fs)", bg_elapsed)
-                    self._reload_noop.set()
-                    if self.is_multi_worker:
-                        self._write_reload_done()
-                    if self._hotswap_standby_meta_file is not None:
-                        self._publish_standby_metadata({"status": "noop"})
-                else:
-                    self._abort_hotswap_cycle(
-                        "background_load",
-                        f"subprocess download failed after {bg_elapsed:.2f}s: {error_msg}",
+                try:
+                    assert self._request_pipe is not None
+                    assert self._result_pipe is not None
+                    verify_in_subprocess = (
+                        self.checkpoint_config.verify_checksums and self._live_swap_enabled
                     )
-                    if self._hotswap_standby_meta_file is not None:
-                        self._publish_standby_metadata({"status": "error", "error": error_msg})
-                continue
+                    self._request_pipe.send(
+                        (self.elapsed_samples, self._active_emb_slot, verify_in_subprocess)
+                    )
+                    result = self._result_pipe.recv()
+                except (BrokenPipeError, EOFError, OSError) as e:
+                    self._abort_hotswap_cycle("subprocess_crash", f"subprocess pipe broken: {e}")
+                    self._respawn_loader_subprocess()
+                    continue
 
-            _, prefix, checksums, created_ts, emb_checksum, pe_checksum = result
-            self._pending_prefix = prefix
-            self._pending_checksums = checksums
-            self._pending_emb_checksum = emb_checksum
-            self._pending_pe_checksum = pe_checksum
-            self._pending_elapsed_samples = int(prefix.split("_")[2].split("/")[0])
-            self._pending_checkpoint_timestamp = created_ts if created_ts > 0 else time.time()
+                bg_elapsed = time.time() - bg_start
 
-            logger.info(
-                "[hotswap] Subprocess download complete (%.2fs), prefix=%s",
-                bg_elapsed,
-                prefix,
-            )
+                if self.metrics_publisher is not None:
+                    self.metrics_publisher.hotswap_background_load_seconds.observe(bg_elapsed)
+                    self.metrics_publisher.checkpoint_reload_step_seconds.labels(
+                        step="hotswap_background_load"
+                    ).observe(bg_elapsed)
 
-            if self._live_swap_enabled:
-                staged = self._stage_live_params()
-                if staged and self._live_pe_enabled:
-                    staged = self._stage_live_post_embeddings()
-                if staged:
-                    t_stage = time.time() - bg_start
-                    if self.metrics_publisher is not None:
-                        self.metrics_publisher.checkpoint_reload_step_seconds.labels(
-                            step="hotswap_live_stage"
-                        ).observe(t_stage)
-                    logger.info("[hotswap-live] Standby GPU state staged (%.2fs)", t_stage)
-                    self._live_swap_ready.set()
-                    self._swap_complete.wait()
-                    self._swap_complete.clear()
-                continue
+                if result[0] == "error":
+                    error_msg = result[1]
+                    if "no greater than old prefix" in error_msg:
+                        logger.info("[hotswap] Subprocess: no new checkpoint (%.2fs)", bg_elapsed)
+                        self._reload_noop.set()
+                        if self.is_multi_worker:
+                            self._write_reload_done()
+                        if self._hotswap_standby_meta_file is not None:
+                            self._publish_standby_metadata({"status": "noop"})
+                        self._reset_server_reload_request()
+                    else:
+                        self._abort_hotswap_cycle(
+                            "background_load",
+                            f"subprocess download failed after {bg_elapsed:.2f}s: {error_msg}",
+                        )
+                        if self._hotswap_standby_meta_file is not None:
+                            self._publish_standby_metadata({"status": "error", "error": error_msg})
+                    continue
 
-            if self._hotswap_standby_meta_file is not None:
-                self._publish_standby_metadata(
-                    {
-                        "status": "success",
-                        "prefix": prefix,
-                        "checksums": checksums,
-                        "emb_checksum": emb_checksum,
-                        "pe_checksum": pe_checksum,
-                        "created_ts": created_ts,
-                        "elapsed_samples": self._pending_elapsed_samples,
-                    }
+                _, prefix, checksums, created_ts, emb_checksum, pe_checksum = result
+                self._pending_prefix = prefix
+                self._pending_checksums = checksums
+                self._pending_emb_checksum = emb_checksum
+                self._pending_pe_checksum = pe_checksum
+                self._pending_elapsed_samples = int(prefix.split("_")[2].split("/")[0])
+                self._pending_checkpoint_timestamp = created_ts if created_ts > 0 else time.time()
+
+                logger.info(
+                    "[hotswap] Subprocess download complete (%.2fs), prefix=%s",
+                    bg_elapsed,
+                    prefix,
                 )
 
-            self._swap_ready.set()
-            self._swap_complete.wait()
-            self._swap_complete.clear()
+                if self._live_swap_enabled:
+                    staged = self._stage_live_params()
+                    if staged and self._live_pe_enabled:
+                        staged = self._stage_live_post_embeddings()
+                    if staged:
+                        t_stage = time.time() - bg_start
+                        if self.metrics_publisher is not None:
+                            self.metrics_publisher.checkpoint_reload_step_seconds.labels(
+                                step="hotswap_live_stage"
+                            ).observe(t_stage)
+                        logger.info("[hotswap-live] Standby GPU state staged (%.2fs)", t_stage)
+                        self._live_swap_ready.set()
+                        self._swap_complete.wait()
+                        self._swap_complete.clear()
+                        self._malloc_trim_after_swap()
+                    continue
+
+                if self._hotswap_standby_meta_file is not None:
+                    self._publish_standby_metadata(
+                        {
+                            "status": "success",
+                            "prefix": prefix,
+                            "checksums": checksums,
+                            "emb_checksum": emb_checksum,
+                            "pe_checksum": pe_checksum,
+                            "created_ts": created_ts,
+                            "elapsed_samples": self._pending_elapsed_samples,
+                        }
+                    )
+
+                self._swap_ready.set()
+                self._swap_complete.wait()
+                self._swap_complete.clear()
+                self._malloc_trim_after_swap()
+
+            finally:
+                self._hotswap_cycle_inflight.clear()
 
         logger.info("[hotswap] Coordinator thread exiting.")
 
@@ -1676,68 +1873,77 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                 break
             if not triggered:
                 continue
-            self._reload_requested.clear()
-
-            t_wait = time.time()
-            while not self._hotswap_stop.is_set():
-                try:
-                    with open(self._hotswap_standby_version_file) as f:
-                        cur = int(f.read().strip() or "0")
-                except (FileNotFoundError, ValueError):
-                    cur = last_version
-                if cur > last_version:
-                    last_version = cur
-                    break
-                if time.time() - t_wait > 1800:
-                    logger.warning(
-                        "[hotswap] Worker %d: timed out waiting for leader's "
-                        "standby payload after 30 min, giving up this cycle",
-                        wid,
-                    )
-                    break
-                time.sleep(0.5)
-            else:
-                continue
-
+            self._hotswap_cycle_inflight.set()
             try:
-                with open(self._hotswap_standby_meta_file) as f:
-                    meta = _json.load(f)
-            except (FileNotFoundError, _json.JSONDecodeError) as e:
-                logger.warning(
-                    "[hotswap] Worker %d: failed to read leader metadata: %s",
-                    wid,
-                    e,
-                )
-                continue
+                self._reload_requested.clear()
 
-            status = meta.get("status")
-            if status == "success":
-                self._pending_prefix = meta["prefix"]
-                self._pending_checksums = meta["checksums"]
-                self._pending_emb_checksum = meta.get("emb_checksum")
-                self._pending_pe_checksum = meta.get("pe_checksum")
-                self._pending_elapsed_samples = meta["elapsed_samples"]
-                created_ts = meta.get("created_ts", 0)
-                self._pending_checkpoint_timestamp = created_ts if created_ts > 0 else time.time()
-                logger.info(
-                    "[hotswap] Worker %d: leader standby ready (version=%d, prefix=%s)",
-                    wid,
-                    last_version,
-                    self._pending_prefix,
-                )
-                self._swap_ready.set()
-                self._swap_complete.wait()
-                self._swap_complete.clear()
-            elif status == "noop":
-                logger.info("[hotswap] Worker %d: leader reported noop (no new ckpt)", wid)
-                self._reload_noop.set()
-                if self.is_multi_worker:
-                    self._write_reload_done()
-            else:
-                self._abort_hotswap_cycle(
-                    "leader_error",
-                    f"worker {wid}: leader reported error/unknown status {status!r}",
-                )
+                t_wait = time.time()
+                while not self._hotswap_stop.is_set():
+                    try:
+                        with open(self._hotswap_standby_version_file) as f:
+                            cur = int(f.read().strip() or "0")
+                    except (FileNotFoundError, ValueError):
+                        cur = last_version
+                    if cur > last_version:
+                        last_version = cur
+                        break
+                    if time.time() - t_wait > 1800:
+                        logger.warning(
+                            "[hotswap] Worker %d: timed out waiting for leader's "
+                            "standby payload after 30 min, giving up this cycle",
+                            wid,
+                        )
+                        break
+                    time.sleep(0.5)
+                else:
+                    continue
+
+                try:
+                    with open(self._hotswap_standby_meta_file) as f:
+                        meta = _json.load(f)
+                except (FileNotFoundError, _json.JSONDecodeError) as e:
+                    logger.warning(
+                        "[hotswap] Worker %d: failed to read leader metadata: %s",
+                        wid,
+                        e,
+                    )
+                    continue
+
+                status = meta.get("status")
+                if status == "success":
+                    self._pending_prefix = meta["prefix"]
+                    self._pending_checksums = meta["checksums"]
+                    self._pending_emb_checksum = meta.get("emb_checksum")
+                    self._pending_pe_checksum = meta.get("pe_checksum")
+                    self._pending_elapsed_samples = meta["elapsed_samples"]
+                    created_ts = meta.get("created_ts", 0)
+                    self._pending_checkpoint_timestamp = (
+                        created_ts if created_ts > 0 else time.time()
+                    )
+                    logger.info(
+                        "[hotswap] Worker %d: leader standby ready (version=%d, prefix=%s)",
+                        wid,
+                        last_version,
+                        self._pending_prefix,
+                    )
+                    self._swap_ready.set()
+                    self._swap_complete.wait()
+                    self._swap_complete.clear()
+                    self._malloc_trim_after_swap()
+                elif status == "noop":
+                    logger.info("[hotswap] Worker %d: leader reported noop (no new ckpt)", wid)
+                    self._reload_noop.set()
+                    if self.is_multi_worker:
+                        self._write_reload_done()
+                    self._reset_server_reload_request()
+                else:
+                    self._abort_hotswap_cycle(
+                        "leader_error",
+                        f"worker {wid}: leader reported error/unknown status {status!r}",
+                    )
+
+            finally:
+                self._hotswap_cycle_inflight.clear()
 
         logger.info("[hotswap] Follower coordinator (worker %d) exiting.", wid)
 
@@ -1990,7 +2196,9 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
             dataset_types=jnp.array([RetrievalDataset.PAD.value], dtype=jnp.int32),
         )
         if isinstance(self.model_config, RecsysTwoTowerModelConfig):
-            post_embeddings = self.model_config.candidate_tower_config.make_post_embeddings()
+            post_embeddings = self.model_config.candidate_tower_config.make_post_embeddings(
+                self.model_config.num_table_slots
+            )
             padded = self.padded_max_posts
             orig = self.model_config.candidate_tower_config.max_posts
             if padded > orig:
@@ -2000,6 +2208,14 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                     embeddings=Parameter(
                         x=padded_emb,
                         pspec=emb.pspec,
+                    )
+                )
+            side_width = self.model_config.mol_side_table_width
+            if side_width:
+                post_embeddings = post_embeddings._replace(
+                    mol_side_table=Parameter(
+                        x=jnp.zeros((orig, side_width), dtype=jnp.float32),
+                        pspec=P(None, None),
                     )
                 )
 
@@ -2176,7 +2392,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
             row_sharded_keys = {pe_key} if pe_checksum is not None else set()
             state = {k: v for k, v in state.items() if k not in row_sharded_keys}
             sums = jax.tree.map(adler32.adler32, state)
-            errors = [k for k, v in sums.items() if k != "opt_state" and v.item() != saved[k]]
+            errors = [k for k, v in sums.items() if v is not None and v.item() != saved[k]]
             if errors:
                 if self.metrics_publisher is not None:
                     self.metrics_publisher.checkpoint_reload_failure_total.labels(
@@ -2302,9 +2518,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                 if self.checkpoint_config.verify_checksums:
                     state_dict = tree_to_dict(unwrap_tree(self.state).purge_opt_state())
                     nfs_checksums = {
-                        k: adler32.adler32(v).item()
-                        for k, v in state_dict.items()
-                        if k != "opt_state"
+                        k: adler32.adler32(v).item() for k, v in state_dict.items() if v is not None
                     }
                 nfs_checksums_json = json.dumps({"global_checksums": nfs_checksums})
                 _save_tensors_to_shm(
@@ -2490,19 +2704,39 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
             self.debug_log_path = path
         return path
 
-    def example_data(self, bs: int) -> RecsysFeaturesBatch:
+    def example_data(self, bs: int, packed_seq_len: int | None = None) -> RecsysFeaturesBatch:
         batch = self.dataset.example_data(bs)
         if self.using_seqpack:
-            batch = pack_batch(
-                batch=batch,
-                num_devices_per_process=self.parallel_config.num_devices_per_process,
-                num_user_prefix_tokens=self.model_config.num_user_prefix_tokens,
-                dist=None,
-                rng=None,
-                block_size=self._seqpack_block_size,
-            )
-            if self.using_fa4:
-                batch = self.add_block_sparse_layout(batch)
+            batch = self._pack_inference_batch(batch, packed_seq_len=packed_seq_len)
+        return batch
+
+    def _pack_inference_batch(
+        self, batch: RecsysFeaturesBatch, *, packed_seq_len: int | None = None
+    ) -> RecsysFeaturesBatch:
+        batch = pack_batch(
+            batch=batch,
+            num_devices_per_process=self.parallel_config.num_devices_per_process,
+            num_user_prefix_tokens=self.model_config.num_user_prefix_tokens,
+            dist=None,
+            rng=None,
+            block_size=self._seqpack_block_size,
+            alloc=self._alloc,
+        )
+        if packed_seq_len is not None:
+            layout = batch.get("packing_layout")
+            assert layout is not None
+            if packed_seq_len != int(layout.segment_ids.shape[1]):
+                batch["packing_layout"] = compact_candidate_layout(
+                    batch,
+                    num_user_prefix_tokens=self.model_config.num_user_prefix_tokens,
+                    block_size=self._seqpack_block_size,
+                    packed_seq_len=packed_seq_len,
+                )
+        if self.using_fa4:
+            batch = self.add_block_sparse_layout(batch)
+        layout = batch.get("packing_layout")
+        if layout is not None and getattr(layout, "cand_slot_lens", None) is not None:
+            batch["packing_layout"] = dc_replace(layout, cand_slot_lens=None)
         return batch
 
     def _get_persistent_buffer(
@@ -2719,11 +2953,14 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
             nodes = numa.memory.get_allocation_allowed_nodes()
             if len(nodes) <= 1:
                 return
-            numa.schedule.run_on_nodes(*nodes)
             numa.memory.set_membind_nodes(*nodes)
+            os.sched_setaffinity(0, schedulable_cpus(*nodes))
             logger.info("NUMA: re-bound CPU+memory to nodes %s", nodes)
         except Exception as e:
             logger.warning("NUMA: failed to re-bind nodes: %s", e)
+
+    def create_dataset(self, ctx: TrainerContext) -> None:
+        pass
 
     def create_state(self, ctx: TrainerContext) -> None:
         assert isinstance(
@@ -2794,6 +3031,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
         request: RequestBatch | None = None,
         eligible_mask: jax.Array | None = None,
         bucket_size: int | None = None,
+        packed_seq_len: int | None = None,
     ) -> Union[jax.Array, np.ndarray, tuple[jax.Array, jax.Array, jax.Array]]:
         raise NotImplementedError
 
@@ -2914,6 +3152,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                     dist=None,
                     rng=None,
                     block_size=self._seqpack_block_size,
+                    alloc=self._alloc,
                 )
                 if self.using_fa4:
                     batch = self.add_block_sparse_layout(batch)
@@ -3065,12 +3304,15 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                 buffer_key = (x.shape, np.dtype(x.dtype))
                 if buffer_key not in self._pinned_buffers:
                     n_shards = self.parallel_config.num_devices_per_process
-                    self._pinned_buffers[buffer_key] = PinnedD2HBuffer(
+                    min_buffers = len(self.retrieval_dataset_types) + 1
+                    buf = PinnedD2HBuffer(
                         shape=x.shape,
                         dtype=np.dtype(x.dtype),
                         num_shards=n_shards,
-                        num_buffers=self.pinned_d2h_num_buffers,
+                        num_buffers=max(self.pinned_d2h_num_buffers, min_buffers),
                     )
+                    buf.begin_cycle()
+                    self._pinned_buffers[buffer_key] = buf
                 return self._pinned_buffers[buffer_key].transfer(x)
             if x.dtype == jnp.bfloat16:
                 return np.asarray(x, dtype=np.float32)
@@ -3116,6 +3358,10 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                 batch_id=last_batch_id,
                 approx_output_bytes=approx_output_bytes,
             ):
+                if self.use_pinned_d2h:
+                    for pinned_buf in self._pinned_buffers.values():
+                        pinned_buf.begin_cycle()
+
                 if isinstance(last_out, jax.Array):
                     with jax_profiler.TraceAnnotation(
                         "block_until_ready",
@@ -3159,13 +3405,14 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                         batch_id=last_batch_id,
                     ):
                         as_np_array_t = Timer()
-                        assert len(last_out) in (3, 4), (
-                            f"model should return (log_probs, cont_preds, has_nan) or "
+                        assert len(last_out) in (3, 4, 6), (
+                            f"model should return (log_probs, cont_preds, [picked_idx, "
+                            f"picked_prob, picked_score,] has_nan) or "
                             f"(top_k_indices, top_k_scores, generated, has_nan), got {len(last_out)}"
                         )
                         *model_out_jax, has_nan_jax = last_out
                         output_array = tuple(as_np_array(x) for x in model_out_jax)
-                        has_nan = bool(np.asarray(has_nan_jax))
+                        has_nan = bool(np.any(np.asarray(has_nan_jax)))
                         logger.info(
                             f"[batch={last_batch_id}] as_np_array took {as_np_array_t.elapsed() * 1000:.2f}ms"
                         )
@@ -3229,11 +3476,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
                     break
 
             reload_triggered = False
-            hotswap_busy = self.enable_hotswap and (
-                self._reload_requested.is_set()
-                or self._swap_ready.is_set()
-                or self._live_swap_ready.is_set()
-            )
+            hotswap_busy = self.enable_hotswap and self._hotswap_cycle_busy()
             if check_reload and not hotswap_busy:
                 if self.is_multi_worker and self._observe_peer_reload_trigger():
                     reload_triggered = True
@@ -3269,11 +3512,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
 
             if self.enable_hotswap and restart_timeout is not None:
                 if time.time() - hotswap_last_reload_trigger >= restart_timeout:
-                    if (
-                        not self._reload_requested.is_set()
-                        and not self._swap_ready.is_set()
-                        and not self._live_swap_ready.is_set()
-                    ):
+                    if not self._hotswap_cycle_busy():
                         logger.info(
                             "[hotswap] Periodic reload trigger (every %.0fs)",
                             restart_timeout,
@@ -3315,7 +3554,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
             self.dequeued_batch_id += 1
             dequeue_t = Timer()
 
-            if self.is_multi_worker:
+            if self.is_multi_worker and self.queue_batch_wait_ms <= 0:
                 _dq_result: list = [None]
                 _dq_event = threading.Event()
 
@@ -3365,25 +3604,21 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
     def _warmup_buckets(self, rng: jax.Array) -> None:
         assert isinstance(self.state, RecsysInferenceState)
         for bs in self.sorted_buckets:
-            batch = self._get_persistent_buffer(0, bs)
-            if self.using_seqpack:
-                batch = pack_batch(
-                    batch=batch,
-                    num_devices_per_process=self.parallel_config.num_devices_per_process,
-                    num_user_prefix_tokens=self.model_config.num_user_prefix_tokens,
-                    dist=None,
-                    rng=None,
-                    block_size=self._seqpack_block_size,
+            for n in self.compiled_lens(bs):
+                batch = self._get_persistent_buffer(0, bs)
+                if self.using_seqpack:
+                    batch = self._pack_inference_batch(batch, packed_seq_len=n)
+                out = self.gather_embeddings_and_forward(
+                    self.state, batch, rng, 0, -1, bucket_size=bs, packed_seq_len=n
                 )
-                if self.using_fa4:
-                    batch = self.add_block_sparse_layout(batch)
-            out = self.gather_embeddings_and_forward(self.state, batch, rng, 0, -1, bucket_size=bs)
-            if isinstance(out, jax.Array):
-                out = out.block_until_ready()
-                logger.info(f"Warmup bucket={bs} output shape: {out.shape}")
-            elif isinstance(out, tuple):
-                out = jax.tree.map(lambda x: x.block_until_ready(), out)
-                logger.info(f"Warmup bucket={bs} output shapes: {[x.shape for x in out]}")
+                if isinstance(out, jax.Array):
+                    out = out.block_until_ready()
+                    logger.info(f"Warmup bucket={bs} len={n} output shape: {out.shape}")
+                elif isinstance(out, tuple):
+                    out = jax.tree.map(lambda x: x.block_until_ready(), out)
+                    logger.info(
+                        f"Warmup bucket={bs} len={n} output shapes: {[x.shape for x in out]}"
+                    )
 
     SUPPORTED_MODEL_CONFIGS = (
         RecsysAggregatedModelConfig,
@@ -3489,6 +3724,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
 
         if self.enable_hotswap:
             self._init_hotswap_buffers()
+            self._server_for_hotswap = server
             if getattr(self, "_is_hotswap_leader", True):
                 target = self._coordinator_loop
                 role = "leader"
@@ -3798,11 +4034,27 @@ class RankingModelRunner(
     ]
 ):
     forward_jit_by_bs: dict[int, JittedOrCompiled] = field(default_factory=dict, init=False)
+    forward_jit_by_bs_len: dict[tuple[int, int | None], JittedOrCompiled] = field(
+        default_factory=dict, init=False
+    )
+    serve_page_decoder: bool = False
+    forward_no_decoder_jit_by_bs: dict[int, JittedOrCompiled] = field(
+        default_factory=dict, init=False
+    )
+    forward_no_decoder_jit_by_bs_len: dict[tuple[int, int | None], JittedOrCompiled] = field(
+        default_factory=dict, init=False
+    )
+    _zero_page_decode_by_bs: dict[int, PageDecodeInputs] = field(default_factory=dict, init=False)
 
-    def _rng_and_init_data(self, seq_len: int | None = None, bs: int | None = None):
+    def _rng_and_init_data(
+        self,
+        seq_len: int | None = None,
+        bs: int | None = None,
+        packed_seq_len: int | None = None,
+    ):
         bs = bs or self.inference_batch_size
         if self.using_seqpack:
-            init_data = self.example_data(bs)
+            init_data = self.example_data(bs, packed_seq_len=packed_seq_len)
             rng = jax.ShapeDtypeStruct((2,), jnp.uint32)
         else:
             rng, init_data = super()._rng_and_init_data(seq_len=seq_len)
@@ -3841,6 +4093,9 @@ class RankingModelRunner(
                     (post_hashes.shape[0], post_hashes.shape[1], self.model_config.sid_num_levels),
                     np.uint16,
                 )
+
+        if self.using_seqpack and cread_decode_from_request_enabled(self.model_config):
+            init_data.update(cread_request_decode_avals(init_data, self.model_config))
 
         return rng, init_data
 
@@ -3929,6 +4184,7 @@ class RankingModelRunner(
         request: xai_recsys_engine.PredictRequestBatch | None = None,
         eligible_mask: jax.Array | None = None,
         bucket_size: int | None = None,
+        packed_seq_len: int | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         assert isinstance(self.model_config, RecsysAggregatedModelConfig)
 
@@ -3962,22 +4218,35 @@ class RankingModelRunner(
             batch["candidate_seq"]["embedding"] = candidate_multimodal_embeddings
 
         bs = bucket_size if bucket_size is not None else self.inference_batch_size
-        forward_jit = self.forward_jit_by_bs[bs]
+        forward_jit = (
+            self.forward_jit_by_bs[bs]
+            if packed_seq_len is None
+            else self.forward_jit_by_bs_len[(bs, packed_seq_len)]
+        )
         params = self.state.params if self._live_swap_enabled else state.params
         with jax_profiler.TraceAnnotation(
             "forward_jit/ranking",
             batch_id=batch_id,
         ):
+            if self.serve_page_decoder:
+                no_decoder_jit = (
+                    self.forward_no_decoder_jit_by_bs[bs]
+                    if packed_seq_len is None
+                    else self.forward_no_decoder_jit_by_bs_len[(bs, packed_seq_len)]
+                )
+                return no_decoder_jit(
+                    params, rng, batch, merged_embeddings, self.zero_page_decode_inputs(bs)
+                )
             return forward_jit(params, rng, batch, merged_embeddings)
 
     def reply_request(
         self,
         request: xai_recsys_engine.PredictRequestBatch,
-        output_array: tuple[np.ndarray, np.ndarray],
+        output_array: tuple[np.ndarray, ...],
         orig_batch_size: int,
         bucket_size: int,
     ) -> None:
-        log_probs, candidate_continuous_predictions = output_array
+        log_probs, candidate_continuous_predictions = output_array[:2]
         if self.using_seqpack:
             log_probs = log_probs.reshape(bucket_size, self.candidate_seq_len, log_probs.shape[-1])
             candidate_continuous_predictions = candidate_continuous_predictions.reshape(
@@ -3998,6 +4267,17 @@ class RankingModelRunner(
         engine_sid_num_levels = (
             self.model_config.sid_num_levels if self.model_config.use_post_sid else 0
         )
+        post_int64_size, user_int64_size = self.dataset.int64_feature_sizes()
+        sid_client = None
+        if self.sid_endpoint and engine_sid_num_levels > 0:
+            sid_client = xai_recsys_engine.PySemanticIdClient(
+                self.sid_endpoint, engine_sid_num_levels
+            )
+            logger.info(
+                "Request-path SID hydration enabled: endpoint=%s sid_num_levels=%d",
+                self.sid_endpoint,
+                engine_sid_num_levels,
+            )
         return xai_recsys_engine.RecsysPredictorServer(
             self.grpc_port,
             self.metrics_port,
@@ -4006,6 +4286,7 @@ class RankingModelRunner(
             channel_size=self.channel_size,
             enqueue_timeout_ms=self.enqueue_timeout_ms,
             queue_max_staleness_ms=self.queue_max_staleness_ms,
+            queue_batch_wait_ms=self.queue_batch_wait_ms,
             enable_deadline_admission=self.enable_deadline_admission,
             deadline_margin_ms=self.deadline_margin_ms,
             deadline_post_ms=self.deadline_post_ms,
@@ -4013,6 +4294,7 @@ class RankingModelRunner(
             service_time_ewma_alpha=self.service_time_ewma_alpha,
             pipeline_depth=1 if self.use_pipelining else 0,
             mm_client=mm_client,
+            sid_client=sid_client,
             user_id_table_size=hash_keys.user_id_table_size,
             user_hash_scales=hash_keys.user_hash_scales,
             user_biases=hash_keys.user_biases,
@@ -4039,12 +4321,17 @@ class RankingModelRunner(
             num_user_categorical_features=recsys_batch.USER_CATEGORICAL_FEATURE_SIZE,
             num_user_bool_features=recsys_batch.USER_BOOL_FEATURE_SIZE,
             num_user_float_features=recsys_batch.USER_FLOAT_FEATURE_SIZE,
-            num_user_int64_features=recsys_batch.USER_INT64_FEATURE_SIZE,
+            num_user_int64_features=user_int64_size,
             num_user_installed_apps=recsys_batch.NUM_USER_INSTALLED_APPS,
             num_post_categorical_features=recsys_batch.POST_CATEGORICAL_FEATURE_SIZE,
             num_post_bool_features=recsys_batch.POST_BOOL_FEATURE_SIZE,
+            enable_stale_post=bool(
+                getattr(
+                    getattr(self.model_config, "feature_prep", None), "enable_stale_post", False
+                )
+            ),
             num_post_float_features=recsys_batch.POST_FLOAT_FEATURE_SIZE,
-            num_post_int64_features=recsys_batch.POST_INT64_FEATURE_SIZE,
+            num_post_int64_features=post_int64_size,
             enable_async_response_compression=self.enable_async_response_compression,
             sid_num_levels=engine_sid_num_levels,
         )
@@ -4060,17 +4347,54 @@ class RankingModelRunner(
         self.create_embedding_init_data()
 
         self.forward_jit_by_bs = {}
+        self.forward_jit_by_bs_len = {}
+        self.forward_no_decoder_jit_by_bs = {}
+        self.forward_no_decoder_jit_by_bs_len = {}
+        dense_lens = self.dense_candidate_lens
+        if dense_lens and self.serve_page_decoder:
+            raise ValueError("dense_candidate_len_buckets does not support serve_page_decoder")
         for bs in self.sorted_buckets:
-            self.forward_jit_by_bs[bs] = self._build_and_register_forward_jit(bs, compiler_options)
+            for n in self.compiled_lens(bs):
+                cand_len = n if dense_lens and n < self.candidate_seq_len else None
+                packed = None if dense_lens else n
+                jit_fn = self._build_and_register_forward_jit(
+                    bs, compiler_options, packed_seq_len=packed, candidate_len=cand_len
+                )
+                self.forward_jit_by_bs_len[(bs, n)] = jit_fn
+                if self.serve_page_decoder:
+                    self.forward_no_decoder_jit_by_bs_len[(bs, n)] = (
+                        self._build_and_register_forward_jit(
+                            bs, compiler_options, packed_seq_len=n, run_decoder=False
+                        )
+                    )
+            self.forward_jit_by_bs[bs] = jit_fn
+            if self.serve_page_decoder:
+                self.forward_no_decoder_jit_by_bs[bs] = self.forward_no_decoder_jit_by_bs_len[
+                    (bs, n)
+                ]
         self.forward_jit = self.forward_jit_by_bs[max(self.sorted_buckets)]
+        if self.compact_candidate_slots:
+            logger.info(
+                "compact candidate slots: compiled packed lengths per bucket %s",
+                {bs: self.packed_seq_lens(bs) for bs in self.sorted_buckets},
+            )
+        if dense_lens:
+            logger.info("dense candidate buckets: compiled candidate lengths %s", dense_lens)
 
     def _build_and_register_forward_jit(
-        self, bs: int, compiler_options: dict[str, Any] | None
+        self,
+        bs: int,
+        compiler_options: dict[str, Any] | None,
+        packed_seq_len: int | None = None,
+        run_decoder: bool = True,
+        candidate_len: int | None = None,
     ) -> JittedOrCompiled:
         assert isinstance(self.model_config, RecsysAggregatedModelConfig)
 
+        _cand_post_keep = _cand_auth_keep = 0
         if self.using_seqpack:
-            trace_batch = self.example_data(bs)
+            assert candidate_len is None, "candidate_len is a dense-layout option"
+            trace_batch = self.example_data(bs, packed_seq_len=packed_seq_len)
             _hist_post_seq = int(np.prod(trace_batch["history_seq"]["post_hashes"].shape[1:]))
             _hist_auth_seq = int(np.prod(trace_batch["history_seq"]["auth_hashes"].shape[1:]))
             _cand_post_seq = int(np.prod(trace_batch["candidate_seq"]["post_hashes"].shape[1:]))
@@ -4148,6 +4472,8 @@ class RankingModelRunner(
             _use_ip = self.model_config.use_ip_address
             _ip_seq = _ht.num_ip_hashes if _use_ip else 0
             merged_batch = bs
+            _cand_post_keep = _ht.num_item_hashes * (candidate_len or self.candidate_seq_len)
+            _cand_auth_keep = _ht.num_author_hashes * (candidate_len or self.candidate_seq_len)
 
         _user_end = _hist_post_seq + _hist_auth_seq + _cand_post_seq + _cand_auth_seq + _user_seq
         embedding_slices = EmbeddingSlices(
@@ -4163,22 +4489,30 @@ class RankingModelRunner(
         def forward_fn(
             batch: RecsysFeaturesBatch,
             merged_embeddings: jax.Array,
+            page_decode: PageDecodeInputs | None = None,
         ):
             assert isinstance(self.model_config, RecsysAggregatedModelConfig)
             sl = embedding_slices
             if self.using_seqpack:
                 recsys_embeddings = _packed_recsys_embeddings(merged_embeddings, sl)
             else:
+                if candidate_len is not None:
+                    batch = {
+                        **batch,
+                        "candidate_seq": jax.tree.map(
+                            lambda x: x[:, :candidate_len], batch["candidate_seq"]
+                        ),
+                    }
                 recsys_embeddings = RecsysEmbeddings(
                     history_post_embeddings=merged_embeddings[:, : sl.hist_post_end, :],
                     history_author_embeddings=merged_embeddings[
                         :, sl.hist_post_end : sl.hist_auth_end, :
                     ],
                     candidate_post_embeddings=merged_embeddings[
-                        :, sl.hist_auth_end : sl.cand_post_end, :
+                        :, sl.hist_auth_end : sl.hist_auth_end + _cand_post_keep, :
                     ],
                     candidate_author_embeddings=merged_embeddings[
-                        :, sl.cand_post_end : sl.cand_auth_end, :
+                        :, sl.cand_post_end : sl.cand_post_end + _cand_auth_keep, :
                     ],
                     user_embeddings=merged_embeddings[:, sl.cand_auth_end : sl.user_end, :],
                     user_ip_embeddings=(
@@ -4188,13 +4522,29 @@ class RankingModelRunner(
                     ),
                 )
             model = self.model_config.make(sharding_context=make_legacy_sharding_context(self.mesh))
-            logits, candidate_continuous_predictions = model.forward(batch, recsys_embeddings)
-            log_probs = jax.nn.log_sigmoid(logits).astype(jnp.float32)
-            cont_preds = candidate_continuous_predictions.astype(jnp.float32)
-            has_nan = jnp.any(jnp.isnan(log_probs))
-            return log_probs, cont_preds, has_nan
+            outputs = model.forward(batch, recsys_embeddings, page_decode, run_decoder=run_decoder)
+            if self.model_config.serve_teacheremb_export_dim:
+                outputs = outputs[:-1]
+            log_probs = jax.nn.log_sigmoid(outputs[0]).astype(jnp.float32)
+            if self.model_config.serve_late_window_composed:
+                log_probs = compose_late_engagement_log_probs(log_probs)
+            cont_preds = outputs[1].astype(jnp.float32)
+            has_nan = jnp.any(jnp.isnan(log_probs), axis=tuple(range(1, log_probs.ndim)))
+            if candidate_len is not None:
+
+                def _pad(x: jax.Array) -> jax.Array:
+                    widths = [(0, 0)] * x.ndim
+                    widths[1] = (0, self.candidate_seq_len - x.shape[1])
+                    return jnp.pad(x, widths)
+
+                log_probs, cont_preds = _pad(log_probs), _pad(cont_preds)
+            return log_probs, cont_preds, *outputs[2:], has_nan
 
         self.forward_fn = forward_fn
+        nan_sharding = jax.sharding.NamedSharding(
+            self.data_sharding.mesh, P(self.data_sharding.spec[0])
+        )
+        num_decode_outputs = 3 if self.serve_page_decoder else 0
 
         forward_jit = JittedOrCompiled(
             jax.jit(
@@ -4204,13 +4554,22 @@ class RankingModelRunner(
                     None,
                     self.data_sharding,
                     self.data_sharding,
+                    *((None,) if self.serve_page_decoder else ()),
                 ),
-                out_shardings=(self.data_sharding, self.data_sharding, None),
+                out_shardings=(
+                    self.data_sharding,
+                    self.data_sharding,
+                    *((nan_sharding,) * num_decode_outputs),
+                    nan_sharding,
+                ),
             ),
-            name=f"forward_fn_bs{bs}",
+            name=f"forward_fn_bs{bs}"
+            + (f"_len{packed_seq_len}" if packed_seq_len is not None else "")
+            + (f"_cand{candidate_len}" if candidate_len is not None else "")
+            + ("" if run_decoder else "_no_decoder"),
         )
 
-        rng, init_data = self._rng_and_init_data(bs=bs)
+        rng, init_data = self._rng_and_init_data(bs=bs, packed_seq_len=packed_seq_len)
 
         merged_embeddings_init = jnp.zeros(
             (
@@ -4233,9 +4592,17 @@ class RankingModelRunner(
             rng,
             init_data,
             merged_embeddings_init,
+            *((self.zero_page_decode_inputs(bs),) if self.serve_page_decoder else ()),
             compiler_options=compiler_options,
         )
         return forward_jit
+
+    def zero_page_decode_inputs(self, bs: int) -> PageDecodeInputs:
+        if bs not in self._zero_page_decode_by_bs:
+            self._zero_page_decode_by_bs[bs] = PageDecodeInputs.no_decode(
+                bs, self.candidate_seq_len
+            )
+        return self._zero_page_decode_by_bs[bs]
 
 
 @final
@@ -4253,9 +4620,26 @@ class RetrievalModelRunner(
     all_post_ids: npt.NDArray[np.int64] | None = None
     all_author_ids: npt.NDArray[np.int64] | None = None
     all_dataset_types: npt.NDArray[np.int32] | None = None
+    enable_topic_filter: bool = False
     enable_dataset_slice_topk: bool = False
     enable_async_topk: bool = False
+    cold_start_max_age_seconds: float = 0.0
     enable_radix_select_topk: bool = False
+    int8_score_pad_rows: int = -1
+    enable_int8_post_table: bool = False
+    enable_shard_local_topk: bool = False
+    _int8_post_table_cache: tuple | None = field(default=None, init=False)
+    _mol_side_tables_cache: tuple | None = field(default=None, init=False)
+    _mol_side_tables_fn: Any = field(default=None, init=False)
+    _all_topic_bitmaps: dict[int, jax.Array] = field(default_factory=dict)
+
+    _mask_pinned_by_bs: dict[int, jax.Array] = field(default_factory=dict)
+    _mask_shard_views_by_bs: dict[int, tuple[npt.NDArray[np.uint8], ...]] = field(
+        default_factory=dict
+    )
+    _all_post_ids_np: npt.NDArray[np.int64] | None = None
+    _all_dataset_types_np: npt.NDArray[np.int32] | None = None
+    _mask_missing_warned: set[int] = field(default_factory=set, init=False)
 
     _dataset_ranges_by_type: dict[int, tuple[int, int]] | None = field(default=None, init=False)
 
@@ -4300,11 +4684,97 @@ class RetrievalModelRunner(
             ranges[val] = (int(s), int(e))
         return ranges
 
+    def _trim_ranges_by_post_age(
+        self,
+        ranges: dict[int, tuple[int, int]] | None,
+        post_ids: npt.NDArray[np.int64] | None,
+    ) -> dict[int, tuple[int, int]] | None:
+        max_age_s = float(self.cold_start_max_age_seconds or 0.0)
+        if max_age_s <= 0 or not ranges or post_ids is None:
+            return ranges
+
+        cutoff_ms = int(time.time() * 1000.0 - max_age_s * 1000.0) - TWITTER_EPOCH_MS
+        if cutoff_ms <= 0:
+            return ranges
+        cutoff_id = cutoff_ms << 22
+
+        ids = np.asarray(post_ids).reshape(-1)
+        out: dict[int, tuple[int, int]] = {}
+        for ds_value, (start, end) in ranges.items():
+            out[ds_value] = (start, end)
+            if ds_value != RetrievalDataset.HOME_COLD.value or end - start <= 0:
+                continue
+            window = ids[start:end]
+            if window.size > 1 and not bool(np.all(window[:-1] <= window[1:])):
+                logger.error(
+                    "cold_start_max_age_seconds: HOME_COLD rows [%d:%d) are not "
+                    "sorted by post_id; skipping age trim",
+                    start,
+                    end,
+                )
+                continue
+            offset = int(np.searchsorted(window, cutoff_id, side="left"))
+            new_start = start + offset
+            floor_start = max(start, end - int(self.large_k))
+            clamped = min(new_start, floor_start)
+            if clamped != new_start:
+                logger.warning(
+                    "cold_start_max_age_seconds=%.0fs would leave %d HOME_COLD rows "
+                    "(< large_k=%d); keeping the %d newest instead",
+                    max_age_s,
+                    end - new_start,
+                    self.large_k,
+                    end - clamped,
+                )
+            out[ds_value] = (clamped, end)
+            logger.info(
+                "Age trim (dataset %d, max_age=%.0fs): [%d:%d) -> [%d:%d) (%d of %d rows kept)",
+                ds_value,
+                max_age_s,
+                start,
+                end,
+                clamped,
+                end,
+                end - clamped,
+                end - start,
+            )
+        return out
+
+    def _finalize_serving_ranges(
+        self,
+        raw: dict[int, tuple[int, int]] | None,
+        post_ids: npt.NDArray[np.int64] | None,
+    ) -> dict[int, tuple[int, int]] | None:
+        if not raw:
+            return raw
+        union = RetrievalDataset.home_union_range(raw)
+        trimmed = self._trim_ranges_by_post_age(raw, post_ids)
+        if trimmed is None:
+            return None
+        if union is not None:
+            trimmed = dict(trimmed)
+            trimmed[RetrievalDataset.HOME.value] = union
+        return trimmed
+
+    def _serving_target_dataset_types(
+        self, ranges: dict[int, tuple[int, int]] | None = None
+    ) -> tuple[int, ...]:
+        launch = tuple(ds.value for ds in self.retrieval_dataset_types)
+        table = ranges if ranges is not None else self._dataset_ranges_by_type
+        if not table or getattr(self, "enable_topic_filter", False):
+            return launch
+        home = RetrievalDataset.HOME.value
+        cold = RetrievalDataset.HOME_COLD.value
+        if home in launch and cold in table and cold not in launch:
+            return launch + (cold,)
+        return launch
+
     def _compute_dataset_ranges(self) -> None:
         if self.all_dataset_types is None:
             self._dataset_ranges_by_type = None
             return
         ranges = self._dataset_ranges_from_types(np.asarray(self.all_dataset_types))
+        ranges = self._finalize_serving_ranges(ranges, self.all_post_ids)
         self._dataset_ranges_by_type = ranges
         if ranges is None:
             return
@@ -4321,6 +4791,8 @@ class RetrievalModelRunner(
         ranges_override: dict[int, tuple[int, int]] | None = None,
     ) -> tuple[tuple[int, int], ...] | None:
         if not self.enable_dataset_slice_topk:
+            return None
+        if self.enable_bloom_filter or self.enable_topic_filter:
             return None
         ranges = ranges_override if ranges_override is not None else self._dataset_ranges_by_type
         if not ranges:
@@ -4351,7 +4823,64 @@ class RetrievalModelRunner(
                 self.state.post_embeddings.dataset_types, dtype=np.int32
             )
             self._compute_dataset_ranges()
+            if self.enable_topic_filter:
+                self._reload_topic_bitmaps()
+            if self.enable_bloom_filter and self.all_post_ids is not None:
+                self._init_bloom_filter_pinned_buffer()
         return new_ckpt_loaded, elapsed_samples, _
+
+    def _reload_topic_bitmaps(self) -> None:
+        new_bitmaps: dict[int, jax.Array] = {}
+        for option, path in _TOPIC_PARQUET_PATHS.items():
+            bitmap = self._load_topic_bitmaps_from_parquet(path)
+            if bitmap is not None:
+                new_bitmaps[option] = bitmap
+                logger.info(f"Loaded topic bitmaps for option {option}: shape={bitmap.shape}")
+        if not new_bitmaps:
+            logger.warning(
+                "No topic bitmaps loaded from any parquet file; "
+                "topic filtering will silently pass through all candidates."
+            )
+        self._all_topic_bitmaps = new_bitmaps
+
+    def _load_topic_bitmaps_from_parquet(self, parquet_path: str) -> jax.Array | None:
+        if self.all_post_ids is None:
+            return None
+
+        if not os.path.exists(parquet_path):
+            logger.warning(f"Topic parquet file not found: {parquet_path}")
+            return None
+
+        logger.info(f"Loading topic bitmaps from parquet: {parquet_path}")
+
+        try:
+            table = pq.read_table(parquet_path, columns=["post_id", "topic_entity_ids"])
+            parquet_post_ids = table.column("post_id").to_numpy()
+            topic_ids_list = table.column("topic_entity_ids").to_pylist()
+
+            raw_bitmaps = [topic_ids_to_bitmap(tids) for tids in topic_ids_list]
+            parquet_bitmaps = bitmaps_to_int32_array(raw_bitmaps)
+
+            sort_idx = np.argsort(parquet_post_ids)
+            sorted_ids = parquet_post_ids[sort_idx]
+            sorted_bitmaps = parquet_bitmaps[sort_idx]
+
+            indices = np.searchsorted(sorted_ids, self.all_post_ids)
+            clamped_indices = np.minimum(indices, len(sorted_ids) - 1)
+            valid = (indices < len(sorted_ids)) & (sorted_ids[clamped_indices] == self.all_post_ids)
+
+            bitmaps = np.zeros((len(self.all_post_ids), NUM_TOPIC_INT32S), dtype=np.int32)
+            bitmaps[valid] = sorted_bitmaps[clamped_indices[valid]]
+
+            matched_count = np.sum(valid)
+            logger.info(
+                f"Loaded topic bitmaps: {matched_count}/{len(self.all_post_ids)} posts matched"
+            )
+            return jnp.array(bitmaps, dtype=jnp.int32)
+
+        except Exception as e:
+            logger.error(f"Failed to load topic bitmaps from parquet: {e}")
+            return None
 
     def _on_post_hotswap(self) -> None:
         assert isinstance(self.state, RecsysInferenceState)
@@ -4365,7 +4894,11 @@ class RetrievalModelRunner(
                 self.state.post_embeddings.dataset_types, dtype=np.int32
             )
             self._compute_dataset_ranges()
-            logger.info("[hotswap] Rebuilt retrieval metadata (post_ids, author_ids)")
+            if self.enable_bloom_filter:
+                self._init_bloom_filter_pinned_buffer()
+            if self.enable_topic_filter:
+                self._reload_topic_bitmaps()
+            logger.info("[hotswap] Rebuilt retrieval metadata (post_ids, author_ids, bloom filter)")
 
     def _prepare_live_swap_derived_state(self, staged_meta: dict[str, np.ndarray]) -> None:
         self._staged_live_retrieval_meta = None
@@ -4373,6 +4906,7 @@ class RetrievalModelRunner(
         author_ids64 = self.two_int32_to_int64(staged_meta["post_embeddings.author_ids"])
         dataset_types = np.asarray(staged_meta["post_embeddings.dataset_types"], dtype=np.int32)
         ranges = self._dataset_ranges_from_types(dataset_types)
+        ranges = self._finalize_serving_ranges(ranges, post_ids64)
         self._precompile_live_two_tower_variants(ranges)
         self._staged_live_retrieval_meta = (post_ids64, author_ids64, dataset_types, ranges)
 
@@ -4411,7 +4945,7 @@ class RetrievalModelRunner(
         self, staged_ranges: dict[int, tuple[int, int]] | None
     ) -> None:
         self._staged_live_forward_compiled = None
-        target_dataset_types = tuple(ds.value for ds in self.retrieval_dataset_types)
+        target_dataset_types = self._serving_target_dataset_types(staged_ranges or None)
         ranges_tuple = self._get_dataset_ranges(
             target_dataset_types, ranges_override=staged_ranges or {}
         )
@@ -4437,6 +4971,9 @@ class RetrievalModelRunner(
                     emb_sds,
                     pe_sds,
                     dtypes_sds,
+                    eligible_sds,
+                    topic_sds,
+                    topic_user_sds,
                 ) = sds
                 with self.mesh:
                     lowered = self._forward_jit_for_bucket(bs).lower(
@@ -4448,6 +4985,9 @@ class RetrievalModelRunner(
                         dtypes_sds,
                         self.large_k,
                         target_dataset_types,
+                        eligible_sds,
+                        topic_sds,
+                        topic_user_sds,
                         ranges_tuple,
                     )
                     compiled = JittedOrCompiled(
@@ -4467,6 +5007,51 @@ class RetrievalModelRunner(
                     e,
                 )
         self._staged_live_forward_compiled = staged or None
+
+    def _init_bloom_filter_pinned_buffer(self) -> None:
+        from xai_checkpointing.common import (
+            _unsafe_jax2np,
+        )
+
+        M = len(self.all_post_ids)
+
+        self._mask_pinned_by_bs = {}
+        self._mask_shard_views_by_bs = {}
+        for bs in self.sorted_buckets:
+            with self.mesh:
+                pinned = jnp.empty(
+                    (bs, M),
+                    dtype=jnp.bool_,
+                    device=self.data_sharding.with_memory_kind("pinned_host"),
+                )
+
+            views = tuple(
+                np.ndarray(
+                    shape=(shard.data.size,),
+                    dtype=np.uint8,
+                    buffer=_unsafe_jax2np(shard.data),
+                )
+                for shard in pinned.addressable_shards
+            )
+            assert bs % len(views) == 0, (
+                f"bloom bucket {bs} must divide evenly across {len(views)} mask shards"
+            )
+            for view in views:
+                view[:] = 1
+            self._mask_pinned_by_bs[bs] = pinned
+            self._mask_shard_views_by_bs[bs] = views
+
+        self._all_post_ids_np = np.ascontiguousarray(self.all_post_ids, dtype=np.int64)
+        self._all_dataset_types_np = np.ascontiguousarray(
+            np.asarray(self.all_dataset_types).reshape(-1), dtype=np.int32
+        )
+
+        total_mb = sum(bs * M for bs in self.sorted_buckets) / 1e6
+        logger.info(
+            f"Allocated pinned bloom filter masks: buckets={self.sorted_buckets}, "
+            f"M={M}, total={total_mb:.1f} MB, "
+            f"num_shards={len(next(iter(self._mask_shard_views_by_bs.values())))}"
+        )
 
     def _get_persistent_buffer(
         self, request_in_flight_id: int, bucket_size: int | None = None
@@ -4516,6 +5101,75 @@ class RetrievalModelRunner(
             history_post_sids=persistent_buffer["history_seq"].get("post_sids"),
         )
 
+    def _build_eligible_mask(
+        self,
+        request: xai_recsys_engine.RetrieveRequestBatch | None,
+        batch_id: int,
+        bucket_size: int | None = None,
+    ) -> jax.Array | None:
+        if not self.enable_bloom_filter:
+            return None
+
+        bs = bucket_size if bucket_size is not None else self.inference_batch_size
+        pinned = self._mask_pinned_by_bs.get(bs)
+        shard_views = self._mask_shard_views_by_bs.get(bs)
+        if pinned is None or shard_views is None:
+            if request is not None and bs not in self._mask_missing_warned:
+                self._mask_missing_warned.add(bs)
+                logger.warning(
+                    "[BloomFilter] no pinned mask buffer for bucket %d "
+                    "(initialized buckets: %s); serving UNFILTERED",
+                    bs,
+                    sorted(self._mask_pinned_by_bs),
+                )
+            return None
+
+        import time
+
+        t0 = time.monotonic()
+
+        if request is None or self.all_post_ids is None:
+            for view in shard_views:
+                view[:] = 1
+        else:
+            post_ids = (
+                self._all_post_ids_np
+                if self._all_post_ids_np is not None
+                else (np.ascontiguousarray(self.all_post_ids, dtype=np.int64))
+            )
+            ds_types = getattr(self, "_all_dataset_types_np", None)
+            if ds_types is None:
+                ds_types = np.ascontiguousarray(
+                    np.asarray(self.all_dataset_types).reshape(-1), dtype=np.int32
+                )
+            request.build_eligible_mask_into_shards(
+                post_ids,
+                ds_types,
+                bs,
+                list(shard_views),
+            )
+
+        t1 = time.monotonic()
+
+        result = jax.device_put(pinned, self.data_sharding)
+
+        t2 = time.monotonic()
+        rust_ms = (t1 - t0) * 1000
+        h2d_ms = (t2 - t1) * 1000
+        logger.info(
+            f"[BloomFilter] batch_id={batch_id} bucket={bs} | "
+            f"rust_build={rust_ms:.1f}ms, h2d={h2d_ms:.1f}ms, total={rust_ms + h2d_ms:.1f}ms"
+        )
+        return result
+
+    def _build_eligible_mask_pipelined(
+        self,
+        request: xai_recsys_engine.RetrieveRequestBatch | None,
+        batch_id: int,
+        bucket_size: int | None = None,
+    ) -> jax.Array | None:
+        return self._build_eligible_mask(request, batch_id, bucket_size)
+
     def _forward_jit_for_bucket(self, bucket_size: int | None) -> JittedOrCompiled:
         bs = bucket_size if bucket_size is not None else self.inference_batch_size
         return self.two_tower_forward_jit_by_bs[bs]
@@ -4530,10 +5184,12 @@ class RetrievalModelRunner(
         request: xai_recsys_engine.RetrieveRequestBatch | None = None,
         eligible_mask: jax.Array | None = None,
         bucket_size: int | None = None,
+        packed_seq_len: int | None = None,
     ) -> dict[int, tuple[jax.Array, jax.Array]]:
         if self._live_swap_enabled:
             state = self.state
         forward_jit = self._forward_jit_for_bucket(bucket_size)
+        bs = bucket_size if bucket_size is not None else self.inference_batch_size
         assert state.post_embeddings is not None
         h2d_state = self._get_h2d_state(request_in_flight_id, bucket_size)
         with jax_profiler.TraceAnnotation(
@@ -4555,11 +5211,57 @@ class RetrievalModelRunner(
                 self.metrics_publisher.model_latency.labels("embedding_lookup").observe(
                     emb_lookup_time
                 )
-        target_dataset_types = tuple(ds.value for ds in self.retrieval_dataset_types)
+        target_dataset_types = self._serving_target_dataset_types()
 
         dataset_ranges = self._get_dataset_ranges(target_dataset_types)
 
-        bs = bucket_size if bucket_size is not None else self.inference_batch_size
+        if eligible_mask is None:
+            eligible_mask = self._build_eligible_mask(request, batch_id, bucket_size)
+        if eligible_mask is not None:
+            assert eligible_mask.shape[0] == bs, (
+                f"eligible_mask rows {eligible_mask.shape[0]} != bucket {bs}; "
+                "per-bucket mask build must match the bucket forward"
+            )
+
+        topic_bitmaps = None
+        topic_user_bitmasks = None
+        if self.enable_topic_filter:
+            topic_filter_mode = 0
+            if request is not None:
+                topic_filter_mode = request.get_topic_filter_mode()
+
+            topic_bitmaps = self._all_topic_bitmaps.get(topic_filter_mode)
+            if topic_bitmaps is None:
+                if topic_filter_mode != 0:
+                    logger.warning(
+                        "topic_filter_mode=%d not loaded in _all_topic_bitmaps; "
+                        "falling back to mode 0",
+                        topic_filter_mode,
+                    )
+                topic_bitmaps = self._all_topic_bitmaps.get(0)
+
+            if topic_bitmaps is None and state.post_embeddings is not None:
+                N = state.post_embeddings.embeddings.x.shape[0]
+                topic_bitmaps = jnp.zeros((N, NUM_TOPIC_INT32S), dtype=jnp.int32)
+
+            batch_size = batch["user_hashes"].shape[0]
+            if request is not None and self._all_topic_bitmaps:
+                topic_entity_id_list = request.get_topic_entity_ids()
+                raw_bitmasks = [0] * batch_size
+                for i, tids in enumerate(topic_entity_id_list):
+                    if i >= batch_size:
+                        break
+                    mask = 0
+                    for tid in tids:
+                        if tid != 0 and tid in TOPIC_ID_TO_BITS:
+                            for bit in TOPIC_ID_TO_BITS[tid]:
+                                mask |= 1 << bit
+                    raw_bitmasks[i] = mask
+                topic_user_bitmasks = jnp.array(
+                    bitmaps_to_int32_array(raw_bitmasks), dtype=jnp.int32
+                )
+            else:
+                topic_user_bitmasks = jnp.zeros((batch_size, NUM_TOPIC_INT32S), dtype=jnp.int32)
 
         if self.enable_hotswap and bs not in self._live_forward_sds:
 
@@ -4573,8 +5275,11 @@ class RetrievalModelRunner(
                 _sds(rng),
                 _sds(batch),
                 _sds(recsys_embeddings),
-                _sds(state.post_embeddings.embeddings.x),
+                _sds(self._post_table_forward_arg(state)),
                 _sds(state.post_embeddings.dataset_types),
+                _sds(eligible_mask),
+                _sds(topic_bitmaps),
+                _sds(topic_user_bitmasks),
             )
 
         live_compiled = (
@@ -4593,8 +5298,11 @@ class RetrievalModelRunner(
                         rng,
                         batch,
                         recsys_embeddings,
-                        state.post_embeddings.embeddings.x,
+                        self._post_table_forward_arg(state),
                         state.post_embeddings.dataset_types,
+                        eligible_mask,
+                        topic_bitmaps,
+                        topic_user_bitmasks,
                     )
                 except Exception:
                     logger.exception(
@@ -4610,16 +5318,79 @@ class RetrievalModelRunner(
                     rng,
                     batch,
                     recsys_embeddings,
-                    state.post_embeddings.embeddings.x,
+                    self._post_table_forward_arg(state),
                     state.post_embeddings.dataset_types,
                     self.large_k,
                     target_dataset_types,
+                    eligible_mask,
+                    topic_bitmaps,
+                    topic_user_bitmasks,
                     dataset_ranges,
                 )
         results_dict = {
             ds_type: result for ds_type, result in zip(target_dataset_types, results_tuple)
         }
         return results_dict
+
+    @property
+    def _mol_serving_kernel(self) -> bool:
+        mc = self.model_config
+        return (
+            isinstance(mc, RecsysTwoTowerModelConfig)
+            and mc.mol_serving_kernel
+            and mc.mol_item_components > 0
+        )
+
+    def _mol_side_tables(self, state: RecsysInferenceState) -> tuple[jax.Array, jax.Array]:
+        x = state.post_embeddings.embeddings.x
+        cache = self._mol_side_tables_cache
+        if cache is not None and cache[0] is x and cache[1] is state.params:
+            return cache[2], cache[3]
+        if self._mol_side_tables_fn is None:
+            mesh = self.mesh
+
+            @hk.transform
+            def side_tables_fn(post_table: jax.Array):
+                model = self.model_config.make(sharding_context=make_legacy_sharding_context(mesh))
+                return model.mol_side_tables(post_table)
+
+            side_sharding = jax.sharding.NamedSharding(mesh, P(None, self.data_sharding.spec[0]))
+            self._mol_side_tables_fn = jax.jit(
+                side_tables_fn.apply,
+                in_shardings=(self.state_sharding.params, None, self.data_sharding),
+                out_shardings=(side_sharding, side_sharding),
+            )
+        t0 = time.time()
+        norms, ibias = jax.block_until_ready(self._mol_side_tables_fn(state.params, None, x))
+        logger.info(
+            "mol_serving_kernel: built side tables norms%s ibias%s in %.0fms",
+            norms.shape,
+            ibias.shape,
+            (time.time() - t0) * 1e3,
+        )
+        self._mol_side_tables_cache = (x, state.params, norms, ibias)
+        return norms, ibias
+
+    def _post_table_forward_arg(self, state: RecsysInferenceState):
+        x = state.post_embeddings.embeddings.x
+        if not self.enable_int8_post_table:
+            if self._mol_serving_kernel:
+                return (x,) + self._mol_side_tables(state)
+            return x
+        cache = self._int8_post_table_cache
+        if cache is None or cache[0] is not x:
+            t0 = time.time()
+            q8, scales = jax.block_until_ready(_quantize_post_table(x))
+            logger.info(
+                "enable_int8_post_table: quantized post table %s bf16 -> int8 in %.0fms",
+                x.shape,
+                (time.time() - t0) * 1e3,
+            )
+            cache = (x, q8, scales)
+            self._int8_post_table_cache = cache
+        if self._mol_serving_kernel:
+            return (cache[1], cache[2]) + self._mol_side_tables(state)
+        return (cache[1], cache[2])
 
     def reply_request(
         self,
@@ -4659,21 +5430,8 @@ class RetrievalModelRunner(
         assert isinstance(self.model_config, RecsysTwoTowerModelConfig)
         hash_keys = self.dataset.hash_table.hash_keys
 
-        sid_client = None
-        _use_post_sid = self.model_config.user_tower_config.use_post_sid
-        sid_num_levels = self.model_config.user_tower_config.sid_num_levels
-        if _use_post_sid and self.sid_endpoint and sid_num_levels > 0:
-            sid_client = xai_recsys_engine.PySemanticIdClient(
-                self.sid_endpoint,
-                sid_num_levels,
-            )
-            logger.info(
-                "SID client connected: endpoint=%s, sid_num_levels=%d",
-                self.sid_endpoint,
-                sid_num_levels,
-            )
-        elif _use_post_sid and not self.sid_endpoint:
-            raise ValueError("use_post_sid=True but no sid_endpoint configured")
+        user_tower = self.model_config.user_tower_config
+        sid_num_levels = user_tower.sid_num_levels if user_tower.use_post_sid else 0
 
         return xai_recsys_engine.RecsysRetrievalPredictorServer(
             self.grpc_port,
@@ -4690,7 +5448,6 @@ class RetrievalModelRunner(
             service_time_ewma_alpha=self.service_time_ewma_alpha,
             pipeline_depth=1 if self.use_pipelining else 0,
             mm_client=mm_client,
-            sid_client=sid_client,
             user_id_table_size=hash_keys.user_id_table_size,
             user_hash_scales=hash_keys.user_hash_scales,
             user_biases=hash_keys.user_biases,
@@ -4705,7 +5462,7 @@ class RetrievalModelRunner(
             author_biases=hash_keys.author_biases,
             author_modulus=hash_keys.author_modulus,
             output_vocab_size=self.dataset.hash_table.output_vocab_size,
-            num_continuous_actions=self.model_config.num_continuous_actions,
+            num_continuous_actions=self.dataset.num_continuous_actions,
             history_seq_len=self.history_seq_len,
             candidate_seq_len=self.candidate_seq_len,
             multimodal_embedding_dim=getattr(self.model_config, "multimodal_embedding_dim", 0),
@@ -4720,10 +5477,15 @@ class RetrievalModelRunner(
             num_user_installed_apps=recsys_batch.NUM_USER_INSTALLED_APPS,
             num_post_categorical_features=recsys_batch.POST_CATEGORICAL_FEATURE_SIZE,
             num_post_bool_features=recsys_batch.POST_BOOL_FEATURE_SIZE,
+            enable_stale_post=bool(
+                getattr(
+                    getattr(self.model_config, "feature_prep", None), "enable_stale_post", False
+                )
+            ),
             num_post_float_features=recsys_batch.POST_FLOAT_FEATURE_SIZE,
             num_post_int64_features=recsys_batch.POST_INT64_FEATURE_SIZE,
             enable_async_response_compression=self.enable_async_response_compression,
-            sid_num_levels=sid_num_levels if sid_client is not None else 0,
+            sid_num_levels=sid_num_levels,
         )
 
     def create_executable(self) -> None:
@@ -4818,13 +5580,27 @@ class RetrievalModelRunner(
         def two_tower_forward_fn(
             batch: RecsysFeaturesBatch,
             merged_embeddings: jax.Array,
-            post_embeddings: jax.Array,
+            post_embeddings: jax.Array | tuple[jax.Array, jax.Array],
             dataset_types: jax.Array,
             large_k: int,
             target_dataset_types: tuple[int, ...],
+            eligible_mask: jax.Array | None = None,
+            topic_bitmaps: jax.Array | None = None,
+            topic_user_bitmasks: jax.Array | None = None,
             dataset_ranges: tuple[tuple[int, int], ...] | None = None,
         ):
             assert isinstance(self.model_config, RecsysTwoTowerModelConfig)
+            post_scales = None
+            mol_side_tables = None
+            if isinstance(post_embeddings, tuple):
+                if len(post_embeddings) == 2:
+                    post_embeddings, post_scales = post_embeddings
+                elif len(post_embeddings) == 3:
+                    post_embeddings, norms, ibias = post_embeddings
+                    mol_side_tables = (norms, ibias)
+                else:
+                    post_embeddings, post_scales, norms, ibias = post_embeddings
+                    mol_side_tables = (norms, ibias)
             sl = embedding_slices
 
             if self.using_seqpack:
@@ -4856,10 +5632,33 @@ class RetrievalModelRunner(
                 dataset_types,
                 large_k,
                 target_dataset_types,
+                eligible_mask,
+                topic_bitmaps=topic_bitmaps,
+                topic_user_bitmasks=topic_user_bitmasks,
                 dataset_ranges=dataset_ranges,
                 use_async_topk=self.enable_async_topk,
                 use_radix_select_topk=self.enable_radix_select_topk,
+                post_scales=post_scales,
+                mol_side_tables=mol_side_tables,
             )
+
+        if self.enable_int8_post_table:
+            post_table_in_sharding = (
+                self.data_sharding,
+                jax.sharding.NamedSharding(self.data_sharding.mesh, P(self.data_sharding.spec[0])),
+            )
+        else:
+            post_table_in_sharding = self.data_sharding
+        if self._mol_serving_kernel:
+            side_sharding = jax.sharding.NamedSharding(
+                self.data_sharding.mesh, P(None, self.data_sharding.spec[0])
+            )
+            base = (
+                post_table_in_sharding
+                if isinstance(post_table_in_sharding, tuple)
+                else (post_table_in_sharding,)
+            )
+            post_table_in_sharding = base + (side_sharding, side_sharding)
 
         return JittedOrCompiled(
             jax.jit(
@@ -4869,11 +5668,18 @@ class RetrievalModelRunner(
                     None,
                     self.data_sharding,
                     self.data_sharding,
-                    self.data_sharding,
+                    post_table_in_sharding,
+                    None,
+                    self.data_sharding if self.enable_bloom_filter else None,
+                    None,
                     None,
                 ),
                 out_shardings=None,
-                static_argnums=[6, 7, 8],
+                static_argnums=[
+                    6,
+                    7,
+                    11,
+                ],
             ),
             name=f"two_tower_forward_fn_bs{bs}",
         )

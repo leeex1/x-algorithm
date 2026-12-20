@@ -1,85 +1,96 @@
-use crate::models::{AuthorId, TweetId};
+use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::fmt::Display;
-use std::hash::Hash;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HydrationError {
-    MissingResponse,
-    Timeout,
-    Rpc(String),
-}
+use std::hash::{BuildHasher, Hash};
+use std::slice;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Hydrated<V> {
     Found(V),
+    Partial(V),
     NotFound,
-    Failed(HydrationError),
+    Failed,
+    Unanswered,
 }
 
 impl<V> Hydrated<V> {
     pub(crate) fn value(&self) -> Option<&V> {
         match self {
-            Hydrated::Found(value) => Some(value),
-            Hydrated::NotFound | Hydrated::Failed(_) => None,
+            Hydrated::Found(value) | Hydrated::Partial(value) => Some(value),
+            Hydrated::NotFound | Hydrated::Failed | Hydrated::Unanswered => None,
         }
     }
 
-    pub(crate) fn is_failed(&self) -> bool {
-        matches!(self, Hydrated::Failed(_))
+    pub(crate) fn into_value(self) -> Option<V> {
+        match self {
+            Hydrated::Found(value) | Hydrated::Partial(value) => Some(value),
+            Hydrated::NotFound | Hydrated::Failed | Hydrated::Unanswered => None,
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        matches!(self, Hydrated::Found(_) | Hydrated::NotFound)
+    }
+
+    pub(crate) fn hedge_rank(&self) -> u8 {
+        match self {
+            Hydrated::Unanswered => 0,
+            Hydrated::Failed => 1,
+            Hydrated::NotFound => 2,
+            Hydrated::Partial(_) => 3,
+            Hydrated::Found(_) => 4,
+        }
+    }
+
+    pub(crate) fn map<V2>(self, f: impl FnOnce(V) -> V2) -> Hydrated<V2> {
+        match self {
+            Hydrated::Found(value) => Hydrated::Found(f(value)),
+            Hydrated::Partial(value) => Hydrated::Partial(f(value)),
+            Hydrated::NotFound => Hydrated::NotFound,
+            Hydrated::Failed => Hydrated::Failed,
+            Hydrated::Unanswered => Hydrated::Unanswered,
+        }
     }
 }
 
-impl<V, E: Display> From<Result<Option<V>, E>> for Hydrated<V> {
+impl<V, E> From<Result<Option<V>, E>> for Hydrated<V> {
     fn from(result: Result<Option<V>, E>) -> Self {
         match result {
             Ok(Some(value)) => Hydrated::Found(value),
             Ok(None) => Hydrated::NotFound,
-            Err(e) => Hydrated::Failed(HydrationError::Rpc(e.to_string())),
+            Err(_) => Hydrated::Failed,
         }
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct HydrationBatch<K, V> {
-    results: HashMap<K, Hydrated<V>>,
+    results: FxHashMap<K, Hydrated<V>>,
 }
 
-pub(crate) type TweetHydrationBatch<V> = HydrationBatch<TweetId, V>;
-pub(crate) type AuthorHydrationBatch<V> = HydrationBatch<AuthorId, V>;
+pub(crate) type RawHydrationBatch<V> = HydrationBatch<u64, V>;
 
 impl<K: Eq + Hash, V> HydrationBatch<K, V> {
-    pub(crate) fn empty() -> Self {
-        Self {
-            results: HashMap::new(),
-        }
+    pub(crate) fn from_results<E, S: BuildHasher>(
+        expected: impl IntoIterator<Item = K>,
+        results: HashMap<K, Result<Option<V>, E>, S>,
+    ) -> Self {
+        Self::from_results_with(expected, results, Hydrated::from)
     }
 
-    pub(crate) fn from_results<E: Display>(
+    pub(crate) fn from_results_with<R, S: BuildHasher>(
         expected: impl IntoIterator<Item = K>,
-        mut results: HashMap<K, Result<Option<V>, E>>,
+        mut results: HashMap<K, R, S>,
+        mut decode: impl FnMut(R) -> Hydrated<V>,
     ) -> Self {
         Self::from_expected(expected, |key| {
             results
                 .remove(key)
-                .map(Hydrated::from)
-                .unwrap_or(Hydrated::Failed(HydrationError::MissingResponse))
+                .map_or(Hydrated::Unanswered, &mut decode)
         })
     }
 
-    pub(crate) fn from_values(
-        expected: impl IntoIterator<Item = K>,
-        mut values: HashMap<K, V>,
-    ) -> Self {
-        Self::from_expected(expected, |key| {
-            values
-                .remove(key)
-                .map(Hydrated::Found)
-                .unwrap_or(Hydrated::Failed(HydrationError::MissingResponse))
-        })
-    }
-
-    pub(crate) fn from_hydrated(results: HashMap<K, Hydrated<V>>) -> Self {
+    pub(crate) fn from_hydrated(results: FxHashMap<K, Hydrated<V>>) -> Self {
         Self { results }
     }
 
@@ -87,7 +98,9 @@ impl<K: Eq + Hash, V> HydrationBatch<K, V> {
         expected: impl IntoIterator<Item = K>,
         mut resolve: impl FnMut(&K) -> Hydrated<V>,
     ) -> Self {
-        let mut results = HashMap::new();
+        let expected = expected.into_iter();
+        let mut results =
+            FxHashMap::with_capacity_and_hasher(expected.size_hint().0, Default::default());
         for key in expected {
             if let Entry::Vacant(entry) = results.entry(key) {
                 let hydrated = resolve(entry.key());
@@ -97,94 +110,88 @@ impl<K: Eq + Hash, V> HydrationBatch<K, V> {
         Self { results }
     }
 
-    pub(crate) fn timed_out(expected: impl IntoIterator<Item = K>) -> Self {
+    pub(crate) fn failed(expected: impl IntoIterator<Item = K>) -> Self {
         Self {
             results: expected
                 .into_iter()
-                .map(|key| (key, Hydrated::Failed(HydrationError::Timeout)))
+                .map(|key| (key, Hydrated::Failed))
                 .collect(),
         }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.results.len()
-    }
-
-    pub(crate) fn failed_count(&self) -> usize {
-        self.results.values().filter(|r| r.is_failed()).count()
     }
 
     pub(crate) fn hydrated(&self, key: &K) -> Option<&Hydrated<V>> {
         self.results.get(key)
     }
 
-    pub(crate) fn into_hydrated(self) -> HashMap<K, Hydrated<V>> {
+    pub(crate) fn into_hydrated(self) -> FxHashMap<K, Hydrated<V>> {
         self.results
     }
 
-    pub(crate) fn get(&self, key: &K) -> Option<&V> {
-        self.results.get(key).and_then(Hydrated::value)
+    #[cfg(test)]
+    pub(crate) fn map<V2>(self, mut f: impl FnMut(V) -> V2) -> HydrationBatch<K, V2> {
+        self.map_hydrated(|hydrated| hydrated.map(&mut f))
     }
 
-    pub(crate) fn get_or_default(&self, key: &K) -> V
-    where
-        V: Clone + Default,
-    {
-        self.get(key).cloned().unwrap_or_default()
-    }
-
-    pub(crate) fn map_keys<K2: Eq + Hash>(self, f: impl Fn(K) -> K2) -> HydrationBatch<K2, V> {
+    #[cfg(test)]
+    pub(crate) fn map_hydrated<V2>(
+        self,
+        mut f: impl FnMut(Hydrated<V>) -> Hydrated<V2>,
+    ) -> HydrationBatch<K, V2> {
         HydrationBatch {
             results: self
                 .results
                 .into_iter()
-                .map(|(key, hydrated)| (f(key), hydrated))
-                .collect(),
-        }
-    }
-
-    pub(crate) fn map<V2>(self, f: impl Fn(V) -> V2) -> HydrationBatch<K, V2> {
-        HydrationBatch {
-            results: self
-                .results
-                .into_iter()
-                .map(|(key, hydrated)| {
-                    let hydrated = match hydrated {
-                        Hydrated::Found(value) => Hydrated::Found(f(value)),
-                        Hydrated::NotFound => Hydrated::NotFound,
-                        Hydrated::Failed(e) => Hydrated::Failed(e),
-                    };
-                    (key, hydrated)
-                })
-                .collect(),
-        }
-    }
-
-    pub(crate) fn project<K2: Eq + Hash>(
-        &self,
-        pairs: impl IntoIterator<Item = (K2, K)>,
-    ) -> HydrationBatch<K2, V>
-    where
-        V: Clone,
-    {
-        HydrationBatch {
-            results: pairs
-                .into_iter()
-                .map(|(new_key, key)| {
-                    let hydrated = match self.results.get(&key) {
-                        Some(hydrated) => hydrated.clone(),
-                        None => Hydrated::Failed(HydrationError::MissingResponse),
-                    };
-                    (new_key, hydrated)
-                })
+                .map(|(key, hydrated)| (key, f(hydrated)))
                 .collect(),
         }
     }
 }
 
+impl<K, V> AsRef<[HydrationBatch<K, V>]> for HydrationBatch<K, V> {
+    fn as_ref(&self) -> &[Self] {
+        slice::from_ref(self)
+    }
+}
+
 impl<K: Eq + Hash, V> Default for HydrationBatch<K, V> {
     fn default() -> Self {
-        Self::empty()
+        Self {
+            results: FxHashMap::default(),
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> crate::clients::hedge::HedgeBatch<K> for HydrationBatch<K, V> {
+    fn is_complete(&self, keys: &[K]) -> bool {
+        keys.iter()
+            .all(|key| matches!(self.hydrated(key), Some(Hydrated::Found(_))))
+    }
+
+    fn has_any_ok(&self) -> bool {
+        self.results.values().any(|answer| {
+            matches!(
+                answer,
+                Hydrated::Found(_) | Hydrated::NotFound | Hydrated::Partial(_)
+            )
+        })
+    }
+
+    fn merge(mut self, second: Self) -> (Self, bool) {
+        let mut rescued = false;
+        for (key, candidate) in second.results {
+            let replace = match self.results.get(&key) {
+                None => true,
+                Some(existing) => candidate.hedge_rank() > existing.hedge_rank(),
+            };
+            if replace {
+                rescued |= matches!(
+                    candidate,
+                    Hydrated::Found(_) | Hydrated::Partial(_) | Hydrated::NotFound
+                );
+                self.results.insert(key, candidate);
+            }
+        }
+        (self, rescued)
     }
 }
 
@@ -192,116 +199,11 @@ impl<K: Eq + Hash, V> Default for HydrationBatch<K, V> {
 mod tests {
     use super::*;
 
-    fn batch(results: HashMap<u64, Result<Option<u32>, &str>>) -> HydrationBatch<u64, u32> {
-        HydrationBatch::from_results(results.keys().copied().collect::<Vec<_>>(), results)
-    }
-
     #[test]
-    fn found_not_found_and_failed_stay_distinguishable() {
-        let batch = batch(HashMap::from([
-            (1, Ok(Some(7))),
-            (2, Ok(None)),
-            (3, Err("backend unavailable")),
-        ]));
-
-        assert_eq!(batch.get(&1), Some(&7));
-        assert_eq!(batch.hydrated(&2), Some(&Hydrated::NotFound));
-        assert_eq!(
-            batch.hydrated(&3),
-            Some(&Hydrated::Failed(HydrationError::Rpc(
-                "backend unavailable".into()
-            )))
-        );
-        assert_eq!(batch.get_or_default(&2), 0);
-        assert_eq!(batch.get_or_default(&3), 0);
-        assert_eq!(batch.failed_count(), 1);
-    }
-
-    #[test]
-    fn absent_expected_keys_become_missing() {
+    fn an_expected_key_the_results_leave_out_is_unanswered() {
         let batch: HydrationBatch<u64, u32> =
             HydrationBatch::from_results([1, 2], HashMap::from([(1, Ok::<_, &str>(Some(7)))]));
 
-        assert_eq!(
-            batch.hydrated(&2),
-            Some(&Hydrated::Failed(HydrationError::MissingResponse))
-        );
-        assert_eq!(batch.failed_count(), 1);
-    }
-
-    #[test]
-    fn timeout_fails_every_expected_key() {
-        let batch: HydrationBatch<u64, u32> = HydrationBatch::timed_out([1, 2]);
-
-        assert_eq!(
-            batch.hydrated(&1),
-            Some(&Hydrated::Failed(HydrationError::Timeout))
-        );
-        assert_eq!(batch.failed_count(), 2);
-        assert_eq!(batch.len(), 2);
-    }
-
-    #[test]
-    fn map_preserves_tri_state() {
-        let mapped = batch(HashMap::from([
-            (1, Ok(Some(7))),
-            (2, Ok(None)),
-            (3, Err("boom")),
-        ]))
-        .map(|v| v * 10);
-
-        assert_eq!(mapped.get(&1), Some(&70));
-        assert_eq!(mapped.hydrated(&2), Some(&Hydrated::NotFound));
-        assert!(matches!(mapped.hydrated(&3), Some(&Hydrated::Failed(_))));
-    }
-
-    #[test]
-    fn project_fans_source_results_out_to_new_keys() {
-        let by_author = batch(HashMap::from([(10, Ok(Some(7))), (20, Err("boom"))]));
-
-        let by_tweet = by_author.project([(TweetId(1), 10), (TweetId(2), 10), (TweetId(3), 20)]);
-
-        assert_eq!(by_tweet.get(&TweetId(1)), Some(&7));
-        assert_eq!(by_tweet.get(&TweetId(2)), Some(&7));
-        assert!(matches!(
-            by_tweet.hydrated(&TweetId(3)),
-            Some(&Hydrated::Failed(_))
-        ));
-        assert_eq!(by_tweet.failed_count(), 1);
-    }
-
-    #[test]
-    fn project_unknown_source_key_is_missing() {
-        let by_author: HydrationBatch<u64, u32> = HydrationBatch::empty();
-
-        let by_tweet = by_author.project([(TweetId(1), 10)]);
-
-        assert_eq!(
-            by_tweet.hydrated(&TweetId(1)),
-            Some(&Hydrated::Failed(HydrationError::MissingResponse))
-        );
-    }
-
-    #[test]
-    fn duplicate_expected_keys_resolve_once() {
-        let batch: HydrationBatch<u64, u32> =
-            HydrationBatch::from_values([1, 1, 2, 2], HashMap::from([(1, 7), (2, 8)]));
-
-        assert_eq!(batch.get(&1), Some(&7));
-        assert_eq!(batch.get(&2), Some(&8));
-        assert_eq!(batch.failed_count(), 0);
-    }
-
-    #[test]
-    fn from_values_marks_present_found_and_absent_missing() {
-        let batch: HydrationBatch<u64, u32> =
-            HydrationBatch::from_values([1, 2], HashMap::from([(1, 7)]));
-
-        assert_eq!(batch.get(&1), Some(&7));
-        assert_eq!(
-            batch.hydrated(&2),
-            Some(&Hydrated::Failed(HydrationError::MissingResponse))
-        );
-        assert_eq!(batch.failed_count(), 1);
+        assert_eq!(batch.hydrated(&2), Some(&Hydrated::Unanswered));
     }
 }

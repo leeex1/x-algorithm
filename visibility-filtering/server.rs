@@ -1,61 +1,281 @@
+use crate::dark_traffic_setup;
+use crate::evaluate_tweets::EvaluateTweetsEndpoint;
+use crate::filter_notifications::FilterNotificationsEndpoint;
+use crate::filter_search::FilterSearchEndpoint;
 use crate::filter_tweets::FilterTweetsEndpoint;
-use crate::get_safety_labels::GetSafetyLabelsEndpoint;
+use crate::hydration::sources::test_users_metadata;
+use crate::server_deps;
 use std::sync::Arc;
 use tonic::codec::CompressionEncoding;
+use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
+use xai_dark_traffic::RejectDarkTrafficLayer;
+use xai_grpc_compression::GrpcZstdLayer;
 use xai_visibility_filtering_proto as vf_pb;
+use xai_x_rpc::grpc_client::TlsMode;
+use xai_x_service_builder::{XService, XServiceBuilder};
+
+#[derive(clap::Args, Debug)]
+pub struct ServeArgs {
+    #[arg(long, default_value_t = 50051u16)]
+    grpc_port: u16,
+    #[arg(long, default_value_t = 9090u16)]
+    metrics_port: u16,
+    #[arg(long, default_value = "atla")]
+    datacenter: String,
+    #[arg(long, default_value = "")]
+    otel_endpoint: String,
+    #[arg(long)]
+    test_users: bool,
+}
+
+pub async fn serve<S: XService<Config = Option<MetadataMap>>>(
+    args: ServeArgs,
+) -> anyhow::Result<()> {
+    if args.test_users {
+        crate::config::refuse_test_users_in_prod();
+    }
+    XServiceBuilder::new("visibility-filtering-service")
+        .grpc_port(args.grpc_port)
+        .metrics_port(args.metrics_port)
+        .datacenter(args.datacenter)
+        .otel_endpoint(args.otel_endpoint)
+        .with_tls(TlsMode::server_mtls_from_env()?)
+        .with_reflection(vf_pb::FILE_DESCRIPTOR_SET)
+        .with_layer(dark_traffic_setup::resolve_layer())
+        .with_layer(RejectDarkTrafficLayer::from_env())
+        .with_layer(GrpcZstdLayer)
+        .http_routes(xai_profiling::profiling_router())
+        .run::<S>(args.test_users.then(test_users_metadata))
+        .await
+}
 
 pub struct VFServer {
-    filter_tweets: FilterTweetsEndpoint,
-    get_safety_labels: GetSafetyLabelsEndpoint,
+    pub(crate) evaluate_tweets: EvaluateTweetsEndpoint,
+    pub(crate) filter_notifications: FilterNotificationsEndpoint,
+    pub(crate) filter_search: FilterSearchEndpoint,
+    pub(crate) filter_tweets: FilterTweetsEndpoint,
 }
 
 #[tonic::async_trait]
-impl xai_x_service_builder::XService for VFServer {
-    type Config = ();
+impl XService for VFServer {
+    type Config = Option<MetadataMap>;
 
-    async fn build(ctx: xai_x_service_builder::ServiceContext<()>) -> Self {
-        VFServer::new(&ctx.datacenter).await
+    async fn build(ctx: xai_x_service_builder::ServiceContext<Option<MetadataMap>>) -> Self {
+        VFServer::new(&ctx.datacenter, ctx.config.as_ref()).await
     }
 
     fn register(self: Arc<Self>, routes: &mut tonic::service::RoutesBuilder) {
-        routes.add_service(
-            vf_pb::VisibilityFilteringServiceServer::from_arc(self)
-                .accept_compressed(CompressionEncoding::Zstd)
-                .accept_compressed(CompressionEncoding::Gzip),
-        );
+        routes.add_service(ACCEPTED_ENCODINGS.into_iter().fold(
+            vf_pb::VisibilityFilteringServiceServer::from_arc(self),
+            |server, encoding| server.accept_compressed(encoding),
+        ));
     }
 }
 
-impl VFServer {
-    pub async fn new(datacenter: &str) -> Self {
-        crate::server_deps::build_prod_server(datacenter).await
-    }
+const ACCEPTED_ENCODINGS: [CompressionEncoding; 2] =
+    [CompressionEncoding::Zstd, CompressionEncoding::Gzip];
 
-    pub fn from_endpoints(
-        filter_tweets: FilterTweetsEndpoint,
-        get_safety_labels: GetSafetyLabelsEndpoint,
-    ) -> Self {
-        Self {
-            filter_tweets,
-            get_safety_labels,
-        }
+impl VFServer {
+    pub(crate) async fn new(datacenter: &str, metadata: Option<&MetadataMap>) -> Self {
+        crate::config::refuse_reference();
+        server_deps::build(datacenter, metadata)
+            .await
+            .into_server(None)
     }
 }
 
 #[tonic::async_trait]
 impl vf_pb::VisibilityFilteringService for VFServer {
+    async fn evaluate_tweets(
+        &self,
+        request: Request<vf_pb::EvaluateTweetsRequest>,
+    ) -> Result<Response<vf_pb::EvaluateTweetsResponse>, Status> {
+        self.evaluate_tweets.handle(request).await
+    }
+
+    async fn filter_notifications(
+        &self,
+        request: Request<vf_pb::FilterNotificationsRequest>,
+    ) -> Result<Response<vf_pb::FilterNotificationsResponse>, Status> {
+        self.filter_notifications.handle(request).await
+    }
+
+    async fn filter_search(
+        &self,
+        request: Request<vf_pb::FilterSearchRequest>,
+    ) -> Result<Response<vf_pb::FilterSearchResponse>, Status> {
+        self.filter_search.handle(request).await
+    }
+
     async fn filter_tweets(
         &self,
         request: Request<vf_pb::VisibilityFilterRequest>,
     ) -> Result<Response<vf_pb::VisibilityFilterResponse>, Status> {
         self.filter_tweets.handle(request).await
     }
+}
 
-    async fn get_safety_labels(
-        &self,
-        request: Request<vf_pb::GetSafetyLabelsRequest>,
-    ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
-        self.get_safety_labels.handle(request).await
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hydration::sources::InMemorySources;
+    use crate::params::ClientSwitches;
+    use crate::scenario::{tweet_data, Wire};
+    use xai_visibility_filtering::evaluated::EvaluationResult;
+    use xai_visibility_filtering::vf_client::XaiVfClient;
+    use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
+    use xai_x_thrift::tweet_service::{
+        TweetFieldsResultFound, TweetFieldsResultNotFound, TweetFieldsResultState,
+    };
+
+    fn server(sources: InMemorySources) -> VFServer {
+        let wire = Wire::new(Arc::new(sources));
+        let post_evaluator = Arc::clone(wire.post_evaluator());
+        VFServer {
+            evaluate_tweets: wire.into_endpoint(),
+            filter_notifications: FilterNotificationsEndpoint::new(
+                Arc::clone(&post_evaluator),
+                ClientSwitches::for_tests(),
+            ),
+            filter_search: FilterSearchEndpoint::new(
+                Arc::clone(&post_evaluator),
+                ClientSwitches::for_tests(),
+            ),
+            filter_tweets: FilterTweetsEndpoint::new(post_evaluator, ClientSwitches::for_tests()),
+        }
+    }
+
+    async fn serve(server: VFServer) -> (tonic::transport::Channel, tokio::task::JoinHandle<()>) {
+        let mut routes = tonic::service::RoutesBuilder::default();
+        Arc::new(server).register(&mut routes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(routes.routes())
+                .serve_with_incoming(futures::stream::unfold(listener, |listener| async {
+                    Some((listener.accept().await.map(|(socket, _)| socket), listener))
+                }))
+                .await
+                .unwrap();
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        (channel, handle)
+    }
+
+    #[tokio::test]
+    async fn evaluate_tweets_loopback_decodes_evaluated_and_not_evaluated() {
+        let (channel, handle) = serve(server(
+            InMemorySources::default().tweet(1, 100).authors(&[100]),
+        ))
+        .await;
+        let client = XaiVfClient::from_channel(channel);
+        let found = TweetFieldsResultState::Found(TweetFieldsResultFound::new(None));
+        let not_found =
+            TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(false, false, None));
+        let home = client
+            .evaluate_tweets(
+                vf_pb::EvaluateTweetsRequest {
+                    safety_level: 8,
+                    tweets: vec![
+                        tweet_data(1, None),
+                        tweet_data(1, Some(2)),
+                        tweet_data(2, None),
+                    ],
+                    ..Default::default()
+                },
+                &Default::default(),
+            )
+            .await;
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        assert_eq!(
+            home.unwrap(),
+            vec![
+                EvaluationResult::Evaluated(Box::new(found)),
+                EvaluationResult::NotEvaluated,
+                EvaluationResult::Evaluated(Box::new(not_found)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_tweets_loopback() {
+        let (channel, handle) = serve(server(
+            InMemorySources::default().tweet(2, 20).authors(&[20]),
+        ))
+        .await;
+        let mut client = VisibilityFilteringServiceClient::new(channel)
+            .send_compressed(CompressionEncoding::Gzip)
+            .accept_compressed(CompressionEncoding::Gzip);
+        let tweet = |tweet_id, author_id| vf_pb::TweetInput {
+            tweet_id,
+            author_id,
+        };
+        let response = client
+            .filter_tweets(vf_pb::VisibilityFilterRequest {
+                safety_level: vf_pb::SafetyLevel::TimelineHome.into(),
+                tweets: vec![tweet(2, Some(20)), tweet(1, None), tweet(2, Some(20))],
+                viewer_id: None,
+                country_code: None,
+            })
+            .await;
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        let results = response.unwrap().into_inner().results;
+        let wire = |result: &vf_pb::TweetVisibilityResult| {
+            (
+                result.tweet_id,
+                result.action.and_then(|a| a.kind),
+                result.filtered_reason.clone().and_then(|r| r.reason),
+            )
+        };
+        let allow = vf_pb::action::Kind::Allow(true);
+        let drop = vf_pb::action::Kind::Drop(vf_pb::DropReason {});
+        let unspecified = vf_pb::filtered_reason::Reason::UnspecifiedReason(true);
+        assert_eq!(
+            results.iter().map(wire).collect::<Vec<_>>(),
+            vec![
+                (2, Some(allow), None),
+                (1, Some(drop), Some(unspecified)),
+                (2, Some(allow), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_search_loopback() {
+        use xai_visibility_filtering::search::{SearchContext, SearchOutcome, SearchRequest};
+
+        let (channel, handle) = serve(server(
+            InMemorySources::default().tweet(1, 100).authors(&[100]),
+        ))
+        .await;
+        let client = XaiVfClient::from_channel(channel);
+        let outcomes = client
+            .filter_search(
+                SearchRequest {
+                    safety_level: xai_x_thrift::safety_level::SafetyLevel::SEARCH_TOP,
+                    viewer_id: None,
+                    post_ids: &[1, 2],
+                    search_context: SearchContext::default(),
+                },
+                &Default::default(),
+            )
+            .await;
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        assert_eq!(
+            outcomes.unwrap(),
+            vec![SearchOutcome::Allowed, SearchOutcome::NotFound]
+        );
     }
 }

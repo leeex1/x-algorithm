@@ -1,6 +1,74 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 X.AI Corp.
-#[derive(Debug, Clone)]
+use std::fmt;
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MultimodalEmbeddingType {
+    #[default]
+    None,
+    V1,
+    V3,
+    V5,
+    V6,
+    V8,
+}
+
+impl MultimodalEmbeddingType {
+    pub const fn dim(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::V1 => 1536,
+            Self::V3 | Self::V5 | Self::V6 | Self::V8 => 1024,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::V1 => "v1",
+            Self::V3 => "v3",
+            Self::V5 => "v5",
+            Self::V6 => "v6",
+            Self::V8 => "v8",
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn trainer_override(self) -> Option<String> {
+        self.is_enabled()
+            .then(|| format!("multimodal_embedding_type={}", self.as_str()))
+    }
+}
+
+impl fmt::Display for MultimodalEmbeddingType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MultimodalEmbeddingType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "null" => Ok(Self::None),
+            "v1" => Ok(Self::V1),
+            "v3" => Ok(Self::V3),
+            "v5" => Ok(Self::V5),
+            "v6" => Ok(Self::V6),
+            "v8" => Ok(Self::V8),
+            other => Err(format!(
+                "unknown multimodal_embedding_type {other:?} (expected none|v1|v3|v5|v6|v8)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HashTableConfig {
     pub user_id_table_size: usize,
     pub user_hash_scales: Vec<i64>,
@@ -25,7 +93,6 @@ pub struct HashTableConfig {
 
     pub output_vocab_size: usize,
     pub num_continuous_actions: usize,
-    pub search_query_embedding_dim: usize,
 
     pub num_user_categorical_features: usize,
     pub num_user_bool_features: usize,
@@ -37,6 +104,18 @@ pub struct HashTableConfig {
     pub num_post_bool_features: usize,
     pub num_post_float_features: usize,
     pub num_post_int64_features: usize,
+
+    pub enable_stale_post: bool,
+    pub enable_stale_post_30d: bool,
+    pub video_completion_history: bool,
+    pub ads_count_features: bool,
+    pub ads_ctr_features: bool,
+    pub viewer_author_count_features: bool,
+    pub ad_side_fields: Vec<crate::util::ad_side::Field>,
+    pub history_display_location: bool,
+    pub ranker_group_features: bool,
+    pub history_app_conv_values: bool,
+    pub candidate_app_purchase_value_mean: bool,
 }
 
 impl HashTableConfig {
@@ -202,7 +281,7 @@ impl HashTableConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelConfig {
     pub hash_table: HashTableConfig,
     pub history_seq_len: usize,
@@ -211,6 +290,7 @@ pub struct ModelConfig {
     pub search_query_embedding_dim: usize,
     pub num_categorical_features: usize,
     pub sid_num_levels: usize,
+    pub user_history_stats_dim: usize,
 }
 
 impl ModelConfig {
@@ -249,6 +329,7 @@ impl ModelConfig {
         num_post_bool_features: usize,
         num_post_float_features: usize,
         num_post_int64_features: usize,
+        enable_stale_post: bool,
     ) -> Self {
         ModelConfig {
             hash_table: HashTableConfig {
@@ -271,7 +352,6 @@ impl ModelConfig {
                 ip_modulus,
                 output_vocab_size,
                 num_continuous_actions,
-                search_query_embedding_dim,
                 num_user_categorical_features,
                 num_user_bool_features,
                 num_user_float_features,
@@ -281,6 +361,17 @@ impl ModelConfig {
                 num_post_bool_features,
                 num_post_float_features,
                 num_post_int64_features,
+                enable_stale_post,
+                enable_stale_post_30d: false,
+                video_completion_history: false,
+                ads_count_features: false,
+                ads_ctr_features: false,
+                viewer_author_count_features: false,
+                ad_side_fields: Vec::new(),
+                history_display_location: false,
+                ranker_group_features: false,
+                history_app_conv_values: false,
+                candidate_app_purchase_value_mean: false,
             },
             history_seq_len,
             candidate_seq_len,
@@ -288,6 +379,35 @@ impl ModelConfig {
             search_query_embedding_dim,
             num_categorical_features,
             sid_num_levels: 0,
+            user_history_stats_dim: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MultimodalEmbeddingType;
+
+    #[test]
+    fn type_dim_matches_python_embedding_config() {
+        assert_eq!(MultimodalEmbeddingType::None.dim(), 0);
+        assert_eq!(MultimodalEmbeddingType::V1.dim(), 1536);
+        assert_eq!(MultimodalEmbeddingType::V3.dim(), 1024);
+        assert_eq!(MultimodalEmbeddingType::V5.dim(), 1024);
+        assert_eq!(MultimodalEmbeddingType::V6.dim(), 1024);
+        assert_eq!(MultimodalEmbeddingType::V8.dim(), 1024);
+    }
+
+    #[test]
+    fn type_parses_cli_and_override_spellings() {
+        assert_eq!(
+            "none".parse::<MultimodalEmbeddingType>().unwrap(),
+            MultimodalEmbeddingType::None
+        );
+        assert_eq!(
+            "V8".parse::<MultimodalEmbeddingType>().unwrap(),
+            MultimodalEmbeddingType::V8
+        );
+        assert!("v2".parse::<MultimodalEmbeddingType>().is_err());
     }
 }

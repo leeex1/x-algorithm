@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 X.AI Corp.
 use crate::adler32::{
-    adler32_combine_partials, adler32_combine_py, adler32_parallel, adler32_shard_partial,
+    adler32_combine_partials, adler32_combine_py, adler32_parallel, adler32_parallel_checked,
+    adler32_shard_partial, adler32_shard_partial_checked,
 };
 #[cfg(target_os = "linux")]
 use crate::copy::{CopyService, Sender};
@@ -77,7 +78,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::DropGuard;
 use tonic::{Request, Response, Status, service::RoutesBuilder};
-use xai_recsys::{model_config::ModelConfig, util::InputBuffer};
+use xai_recsys::{model_config::ModelConfig, reply::ReplyMetadata, util::InputBuffer};
 use xai_recsys_server::LoadGauge;
 use xai_recsys_server::{CancellationToken, GrpcConfig, HttpServer};
 
@@ -205,6 +206,7 @@ const MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
 const CHANNEL_SIZE: usize = 2048;
 const ENQUEUE_TIMEOUT_MS: u64 = 1000;
 const QUEUE_MAX_STALENESS_MS: u64 = 1200;
+const QUEUE_BATCH_WAIT_MS: f64 = 0.0;
 
 #[pyclass(module = "xai_recsys_engine", get_all)]
 pub struct ReqCandidateSequence {
@@ -430,15 +432,18 @@ impl PredictRequestBatch {
                                 dist_entry.candidate = Some(candidate.clone());
                             }
 
-                            if item.return_log_map {
+                            if item.return_logits_list {
+                                dist_entry.requested_action_logits = item
+                                    .requested_action_indices
+                                    .iter()
+                                    .map(|&idx| {
+                                        dist.get(idx as usize).copied().unwrap_or(f32::NEG_INFINITY)
+                                    })
+                                    .collect();
+                            } else if item.return_log_map {
                                 for idx in item.requested_action_indices.iter() {
                                     if let Some(v) = dist.get(*idx as usize) {
                                         dist_entry.index_to_logits.insert(*idx, *v);
-                                    }
-                                }
-                                for idx in item.requested_continuous_action_indices.iter() {
-                                    if let Some(v) = cont_pred.get(*idx as usize) {
-                                        dist_entry.index_to_continuous_values.insert(*idx, *v);
                                     }
                                 }
                             } else if item.return_logprob {
@@ -447,6 +452,13 @@ impl PredictRequestBatch {
                             } else {
                                 dist_entry.logits = dist.to_vec();
                                 dist_entry.continuous_actions_values = cont_pred.to_vec();
+                            }
+                            if item.return_logits_list || item.return_log_map {
+                                for idx in item.requested_continuous_action_indices.iter() {
+                                    if let Some(v) = cont_pred.get(*idx as usize) {
+                                        dist_entry.index_to_continuous_values.insert(*idx, *v);
+                                    }
+                                }
                             }
 
                             dist_entry
@@ -895,8 +907,7 @@ struct RecsysPredictorImpl {
     reload_directive: Arc<StdMutex<Option<ReloadDirective>>>,
     enqueue_timeout_ms: u64,
     mm_embeddings_client: Option<MmEmbeddingsClient>,
-    #[allow(dead_code)]
-    sid_client: Option<Arc<crate::sid_client::SemanticIdClient>>,
+    sid_client: Option<crate::sid_client::SemanticIdClient>,
     admission: Arc<AdmissionController>,
     #[allow(dead_code)]
     prefetch_mm_query_config: Option<Arc<PrefetchMmQueryConfig>>,
@@ -1019,11 +1030,13 @@ impl RecsysPredictorImpl {
             })?;
         let _in_flight_guard = InFlightGuard::new();
 
+        let mut reply = ReplyMetadata::from_request(&request);
+
         let sequence = request.sequences.pop();
 
         let columnar_sequence_bytes = request.columnar_sequences.pop().filter(|b| !b.is_empty());
 
-        let candidate_set = match request.candidate_sets.pop() {
+        let mut candidate_set = match request.candidate_sets.pop() {
             Some(candidate_set) => candidate_set,
             _ => {
                 return Err(Status::invalid_argument(
@@ -1031,6 +1044,20 @@ impl RecsysPredictorImpl {
                 ));
             }
         };
+
+        if let Some(reply) = reply.as_mut()
+            && let Some(sid_client) = self.sid_client.as_ref()
+        {
+            sid_client
+                .hydrate(
+                    &mut candidate_set,
+                    reply,
+                    self.model_config.candidate_seq_len,
+                    deadline,
+                )
+                .await;
+        }
+
         let cancel_token_clone = cancel_token.clone();
         let request_id_clone = request_id.clone();
         tokio::spawn(async move {
@@ -1046,11 +1073,13 @@ impl RecsysPredictorImpl {
 
         let distribution_sets = handle_request(
             candidate_set,
+            reply,
             sequence,
             columnar_sequence_bytes,
             request.return_logprob,
             request.top_logprobs_num,
             request.return_log_map,
+            request.return_logits_list,
             request.requested_action_indices,
             request.requested_continuous_action_indices,
             request.return_candidate_tweet_id_only,
@@ -1167,47 +1196,20 @@ impl pb::recsys_predictor_server::RecsysPredictor for RecsysPredictorImpl {
             ),
             serving_prefix: self.serving_prefix.lock().unwrap().clone(),
             peer_ready: self.peer_ready.load(Ordering::SeqCst),
+            staging_prefix: String::new(),
         }))
-    }
-}
-
-fn fill_semantic_ids(
-    sids: &std::collections::HashMap<i64, Vec<i32>>,
-    post_ids: &[i64],
-    dst: &mut [u16],
-    sid_dim: usize,
-) {
-    for (j, &post_id) in post_ids.iter().enumerate() {
-        if post_id == 0 {
-            continue;
-        }
-        if let Some(codes) = sids.get(&post_id) {
-            assert_eq!(
-                codes.len(),
-                sid_dim,
-                "SID codes length ({}) != sid_num_levels ({}) for post_id {}",
-                codes.len(),
-                sid_dim,
-                post_id,
-            );
-            let dst_start = j * sid_dim;
-            for (d, &c) in dst[dst_start..dst_start + sid_dim]
-                .iter_mut()
-                .zip(codes.iter())
-            {
-                *d = (c + 1) as u16;
-            }
-        }
     }
 }
 
 async fn handle_request(
     candidate_set: CandidateSet,
+    reply: Option<ReplyMetadata>,
     sequence: Option<UserActionSequence>,
     columnar_sequence_bytes: Option<Bytes>,
     return_logprob: bool,
     top_logprobs_num: u32,
     return_log_map: bool,
+    return_logits_list: bool,
     requested_action_indices: Vec<u32>,
     requested_continuous_action_indices: Vec<u32>,
     return_candidate_tweet_id_only: bool,
@@ -1226,7 +1228,7 @@ async fn handle_request(
 
     let start = std::time::Instant::now();
 
-    let input_buffer = if let Some(ref columnar_bytes) = columnar_sequence_bytes {
+    let mut input_buffer = if let Some(ref columnar_bytes) = columnar_sequence_bytes {
         log::debug!(
             "Computing input buffer from columnar bytes for request_id: {} ({} bytes)",
             request_id,
@@ -1321,6 +1323,9 @@ async fn handle_request(
             conversion_history.as_ref(),
         )
     };
+    if let Some(reply) = &reply {
+        input_buffer.apply_reply_features(model_config, &candidate_set, sequence.as_ref(), reply);
+    }
     let duration = start.elapsed();
     INPUT_BUFFER_COMPUTATION_TIME.observe(duration.as_secs_f64());
     log::debug!(
@@ -1334,6 +1339,7 @@ async fn handle_request(
         return_logprob,
         top_logprobs_num,
         return_log_map,
+        return_logits_list,
         requested_action_indices,
         requested_continuous_action_indices,
         return_candidate_tweet_id_only,
@@ -1609,7 +1615,7 @@ impl PrepareBatch<PredictRequestBatch> for RankingBatchPrep {
         let mut candidate_embeddings_arrays = Vec::new();
         if let Some(tuple) = &candidate_embeddings_tuple {
             for item in tuple.iter() {
-                let arr: &Bound<'_, PyArray1<f16>> = item.downcast()?;
+                let arr: &Bound<'_, PyArray1<f16>> = item.cast()?;
                 candidate_embeddings_arrays.push(arr.readwrite());
             }
         }
@@ -1907,7 +1913,7 @@ impl PrepareBatch<PredictRequestBatch> for RankingBatchPrep {
         let output_vocab_size = model_config.hash_table.output_vocab_size;
         let num_continuous_actions = model_config.hash_table.num_continuous_actions;
         let embedding_dim = model_config.multimodal_embedding_dim;
-        let search_query_embedding_dim = model_config.hash_table.search_query_embedding_dim;
+        let search_query_embedding_dim = model_config.search_query_embedding_dim;
         let sid_num_levels = model_config.sid_num_levels;
 
         py.detach(|| {
@@ -2054,6 +2060,7 @@ impl PrepareBatch<PredictRequestBatch> for RankingBatchPrep {
                     .par_chunks(chunk_size)
                     .zip(candidate_embeddings_slices.par_iter_mut())
                     .for_each(|(items_chunk, shard_slice)| {
+                        shard_slice.fill(f16::ZERO);
                         shard_slice
                             .par_chunks_exact_mut(row_size)
                             .zip(items_chunk.par_iter())
@@ -2061,7 +2068,10 @@ impl PrepareBatch<PredictRequestBatch> for RankingBatchPrep {
                                 if let Some(ref input_buffer) = item.input_buffer {
                                     let src = &input_buffer.candidate_embeddings;
                                     let copy_len = embedding_row.len().min(src.len());
-                                    embedding_row[..copy_len].copy_from_slice(&src[..copy_len]);
+                                    if copy_len > 0 {
+                                        embedding_row[..copy_len]
+                                            .copy_from_slice(&src[..copy_len]);
+                                    }
                                 }
                             });
                     });
@@ -2070,14 +2080,23 @@ impl PrepareBatch<PredictRequestBatch> for RankingBatchPrep {
             if search_query_embedding_dim > 0
                 && let Some(sq_slice) = candidate_search_query_embeddings_slice
             {
+                sq_slice.fill(0.0);
                 sq_slice
                     .par_chunks_exact_mut(candidate_seq_len * search_query_embedding_dim)
                     .take(length_of_input)
                     .zip(request.items.par_iter())
                     .for_each(|(search_query_emb_row, item)| {
                         if let Some(ref input_buffer) = item.input_buffer {
-                            search_query_emb_row
-                                .copy_from_slice(&input_buffer.candidate_search_query_embeddings);
+                            let src = &input_buffer.candidate_search_query_embeddings;
+                            if src.len() == search_query_embedding_dim {
+                                let n_rep = input_buffer
+                                    .num_real_candidates(num_item_hashes, candidate_seq_len);
+                                xai_recsys::util::repeat_query_into(
+                                    search_query_emb_row,
+                                    src,
+                                    n_rep,
+                                );
+                            }
                         }
                     });
             }
@@ -2751,7 +2770,8 @@ struct RecsysRetrievalPredictorImpl {
     reload_directive: Arc<StdMutex<Option<ReloadDirective>>>,
     enqueue_timeout_ms: u64,
     mm_embeddings_client: Option<MmEmbeddingsClient>,
-    sid_client: Option<Arc<crate::sid_client::SemanticIdClient>>,
+    #[allow(dead_code)]
+    sid_client: Option<crate::sid_client::SemanticIdClient>,
     admission: Arc<AdmissionController>,
     prefetch_mm_query_config: Option<Arc<PrefetchMmQueryConfig>>,
 }
@@ -2870,7 +2890,6 @@ impl RecsysRetrievalPredictorImpl {
             &self.model_config,
             &cancel_token,
             self.enqueue_timeout_ms,
-            &self.sid_client,
             request.client_context,
             request.user_context,
             deadline,
@@ -2909,6 +2928,24 @@ impl RecsysRetrievalPredictorImpl {
 impl pb::recsys_retrieval_predictor_server::RecsysRetrievalPredictor
     for RecsysRetrievalPredictorImpl
 {
+    async fn score_posts(
+        &self,
+        _request: Request<pb::ScorePostsRequest>,
+    ) -> tonic::Result<Response<pb::ScorePostsResponse>> {
+        Err(Status::unimplemented(
+            "post action scores are served by the Rust host only",
+        ))
+    }
+
+    async fn retrieve_top_k_users(
+        &self,
+        _request: Request<pb::RetrieveTopKUsersRequest>,
+    ) -> tonic::Result<Response<pb::RetrieveTopKUsersResponse>> {
+        Err(Status::unimplemented(
+            "post-to-user retrieval is served by the Rust host only (--enable-post-to-user)",
+        ))
+    }
+
     async fn retrieve_top_k_candidates(
         &self,
         request: Request<pb::RetrieveTopKCandidatesRequest>,
@@ -2958,6 +2995,7 @@ impl pb::recsys_retrieval_predictor_server::RecsysRetrievalPredictor
             ),
             serving_prefix: self.serving_prefix.lock().unwrap().clone(),
             peer_ready: self.peer_ready.load(Ordering::SeqCst),
+            staging_prefix: String::new(),
         }))
     }
 }
@@ -2975,7 +3013,6 @@ async fn handle_retrieval_request(
     model_config: &ModelConfig,
     cancellation_token: &CancellationToken,
     enqueue_timeout_ms: u64,
-    sid_client: &Option<Arc<crate::sid_client::SemanticIdClient>>,
     client_context: Option<pb::ClientContext>,
     user_context: Option<pb::UserContext>,
     deadline: Option<Instant>,
@@ -2990,7 +3027,7 @@ async fn handle_retrieval_request(
         .unwrap_or("");
 
     let start = std::time::Instant::now();
-    let mut input_buffer = if let Some(ref columnar_bytes) = columnar_sequence_bytes {
+    let input_buffer = if let Some(ref columnar_bytes) = columnar_sequence_bytes {
         log::debug!(
             "Computing retrieval input buffer from columnar bytes ({} bytes)",
             columnar_bytes.len()
@@ -3028,25 +3065,6 @@ async fn handle_retrieval_request(
             user_context.as_ref(),
         )
     };
-
-    let sid_num_levels = model_config.sid_num_levels;
-    if sid_num_levels > 0
-        && let Some(client) = sid_client.as_ref()
-    {
-        let history_ids: Vec<i64> = input_buffer
-            .history_post_ids
-            .iter()
-            .copied()
-            .filter(|&id| id != 0)
-            .collect();
-        let sids = client.lookup(&history_ids).await;
-        fill_semantic_ids(
-            &sids,
-            &input_buffer.history_post_ids,
-            &mut input_buffer.history_semantic_ids,
-            sid_num_levels,
-        );
-    }
 
     let duration = start.elapsed();
     INPUT_BUFFER_COMPUTATION_TIME.observe(duration.as_secs_f64());
@@ -3133,6 +3151,7 @@ macro_rules! server_impl {
                         channel_size = CHANNEL_SIZE,
                         enqueue_timeout_ms = ENQUEUE_TIMEOUT_MS,
                         queue_max_staleness_ms = QUEUE_MAX_STALENESS_MS,
+                        queue_batch_wait_ms = QUEUE_BATCH_WAIT_MS,
                         mm_client = None,
                         sid_client = None,
                         user_id_table_size = 100_000,
@@ -3168,6 +3187,7 @@ macro_rules! server_impl {
                         num_post_bool_features = 0,
                         num_post_float_features = 0,
                         num_post_int64_features = 0,
+                        enable_stale_post = false,
                         enable_async_response_compression = false,
                         sid_num_levels = 0,
                         copy_max_entries = DEFAULT_MAX_ENTRIES,
@@ -3188,6 +3208,7 @@ macro_rules! server_impl {
                         tls_cert_path = None,
                         tls_key_path = None,
                         tls_client_ca_path = None,
+                        dscp = None,
                     ))]
             fn new(
                         grpc_port: u16,
@@ -3197,6 +3218,7 @@ macro_rules! server_impl {
                         channel_size: usize,
                         enqueue_timeout_ms: u64,
                         queue_max_staleness_ms: u64,
+                        queue_batch_wait_ms: f64,
                         mm_client: Option<&PyMmEmbeddingsClient>,
                         sid_client: Option<&crate::sid_client::PySemanticIdClient>,
                         user_id_table_size: usize,
@@ -3232,6 +3254,7 @@ macro_rules! server_impl {
                         num_post_bool_features: usize,
                         num_post_float_features: usize,
                         num_post_int64_features: usize,
+                        enable_stale_post: bool,
                         enable_async_response_compression: bool,
                         sid_num_levels: usize,
                         #[allow(unused_variables)]
@@ -3255,6 +3278,7 @@ macro_rules! server_impl {
                         tls_cert_path: Option<String>,
                         tls_key_path: Option<String>,
                         tls_client_ca_path: Option<String>,
+                        dscp: Option<u8>,
                     ) -> PyResult<Self> {
                         xai_recsys_server::init_env_logger();
                         let queue_max_staleness = if queue_max_staleness_ms == 0 {
@@ -3263,10 +3287,12 @@ macro_rules! server_impl {
                             Duration::from_millis(queue_max_staleness_ms)
                         };
                         let (request_queue, sender, background_task) =
-                            RequestQueue::<$item_type>::new(
+                            RequestQueue::<$item_type>::with_batch_wait(
                                 batch_size,
                                 channel_size,
                                 queue_max_staleness,
+                                (queue_batch_wait_ms > 0.0)
+                                    .then(|| Duration::from_secs_f64(queue_batch_wait_ms / 1000.0)),
                             );
 
                         let admission = Arc::new(AdmissionController::new(AdmissionConfig {
@@ -3317,6 +3343,7 @@ macro_rules! server_impl {
                             num_post_bool_features,
                             num_post_float_features,
                             num_post_int64_features,
+                            enable_stale_post,
                         );
                         internal_model_config.sid_num_levels = sid_num_levels;
                         let reload_request = Arc::new(AtomicBool::new(false));
@@ -3345,7 +3372,6 @@ macro_rules! server_impl {
                         let _guard = runtime.enter();
 
                         let mm_embeddings_client = mm_client.map(|c| c.client().clone());
-                        let sid_client_arc = sid_client.map(|c| c.build());
 
                         let prefetch_mm_query_config: Option<Arc<PrefetchMmQueryConfig>> =
                             if prefetch_mm_query_for_retrieval && mm_embeddings_client.is_some() {
@@ -3384,7 +3410,7 @@ macro_rules! server_impl {
                             reload_directive: reload_directive.clone(),
                             enqueue_timeout_ms,
                             mm_embeddings_client,
-                            sid_client: sid_client_arc,
+                            sid_client: sid_client.map(|c| c.build()),
                             admission: admission.clone(),
                             prefetch_mm_query_config,
                         };
@@ -3430,6 +3456,9 @@ macro_rules! server_impl {
                                 .with_readyz_endpoint();
                             if let Some(tls) = tls_config {
                                 grpc_config = grpc_config.with_tls_config(tls);
+                            }
+                            if let Some(dscp) = dscp {
+                                grpc_config = grpc_config.with_dscp(dscp);
                             }
                             HttpServer::builder(
                                 metrics_port,
@@ -3542,6 +3571,15 @@ macro_rules! server_impl {
                                     fn set_serving_prefix(&self, prefix: &str) {
                 *self.serving_prefix.lock().unwrap() = prefix.to_string();
             }
+
+                                    #[cfg(target_os = "linux")]
+            fn forget_copy_prefix(&self, prefix: &str) {
+                let _guard = self.runtime.enter();
+                self.copy_sender.forget(prefix);
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            fn forget_copy_prefix(&self, _prefix: &str) {}
 
                                                                                     #[cfg(target_os = "linux")]
             fn publish_peer_manifest(
@@ -3755,8 +3793,10 @@ pub fn xai_recsys_engine(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_arrays_from_storage, m)?)?;
     m.add_function(wrap_pyfunction!(remove_old_from_storage, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(adler32_parallel_checked, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_combine_py, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_shard_partial, m)?)?;
+    m.add_function(wrap_pyfunction!(adler32_shard_partial_checked, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_combine_partials, m)?)?;
     Ok(())
 }

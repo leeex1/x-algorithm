@@ -1,13 +1,14 @@
 use include_dir::{include_dir, Dir};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use xai_x_thrift::action::{self, Action, AnyInterstitial, MediaInterstitial};
 use xai_x_thrift::safety_result::{FilteredReason, SafetyResult};
 
-static TRANSLATIONS: Dir = include_dir!("$CARGO_MANIFEST_DIR/resources/translations");
+pub(crate) static TRANSLATIONS: Dir = include_dir!("$CARGO_MANIFEST_DIR/resources/translations");
 const DEFAULT_LANG: &str = "en";
 
-static COPY: LazyLock<HashMap<String, HashMap<String, String>>> = LazyLock::new(|| {
+pub(crate) static COPY: LazyLock<HashMap<String, HashMap<String, String>>> = LazyLock::new(|| {
     #[derive(serde::Deserialize)]
     struct Catalog {
         data: Vec<Entry>,
@@ -41,10 +42,26 @@ static COPY: LazyLock<HashMap<String, HashMap<String, String>>> = LazyLock::new(
     by_lang
 });
 
+fn normalize_lang(lang: &str) -> Cow<'_, str> {
+    if lang.bytes().any(|b| b.is_ascii_uppercase() || b == b'_') {
+        let mut out = String::with_capacity(lang.len());
+        for c in lang.chars() {
+            out.push(if c == '_' {
+                '-'
+            } else {
+                c.to_ascii_lowercase()
+            });
+        }
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(lang)
+    }
+}
+
 pub fn translate(resname: &str, lang: &str) -> Option<&'static str> {
-    let lang = lang.to_ascii_lowercase();
-    let primary = lang.split(['-', '_']).next().unwrap_or(&lang);
-    [lang.as_str(), primary, DEFAULT_LANG]
+    let lang = normalize_lang(lang);
+    let primary = lang.split('-').next().unwrap_or(&lang);
+    [&*lang, primary, DEFAULT_LANG]
         .into_iter()
         .find_map(|l| COPY.get(l).and_then(|m| m.get(resname)))
         .map(String::as_str)
@@ -68,12 +85,20 @@ static RTL_LANGS: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
 });
 
 pub fn is_rtl(lang: &str) -> bool {
-    let lang = lang.to_ascii_lowercase();
-    let primary = lang.split(['-', '_']).next().unwrap_or(&lang);
-    [lang.as_str(), primary]
+    let lang = normalize_lang(lang);
+    let primary = lang.split('-').next().unwrap_or(&lang);
+    [&*lang, primary]
         .into_iter()
         .find_map(|l| RTL_LANGS.get(l).copied())
         .unwrap_or(false)
+        || icu_rtl(primary)
+}
+
+fn icu_rtl(primary: &str) -> bool {
+    matches!(
+        primary,
+        "ar" | "ckb" | "dv" | "fa" | "he" | "iw" | "ji" | "ps" | "sd" | "ug" | "ur" | "yi"
+    )
 }
 
 pub fn get_safety_result(reason: &FilteredReason) -> Option<&SafetyResult> {
@@ -110,12 +135,9 @@ pub fn get_tweet_visibility_nudge(sr: &SafetyResult) -> Option<&action::TweetVis
 pub fn get_limited_actions_policy(sr: &SafetyResult) -> Option<&action::LimitedActionsPolicy> {
     match &sr.action {
         Action::LimitedEngagements(le) => le.limited_actions_policy.as_ref(),
-        Action::TweetInterstitial(ti) if ti.limited_engagements.is_some() => ti
-            .limited_engagements
-            .as_ref()
-            .and_then(|le| le.limited_actions_policy.as_ref()),
-        Action::TweetInterstitial(ti) => match ti.interstitial.as_ref() {
-            Some(AnyInterstitial::InterstitialLimitedEngagements(ile)) => {
+        Action::TweetInterstitial(ti) => match (&ti.limited_engagements, &ti.interstitial) {
+            (Some(le), _) => le.limited_actions_policy.as_ref(),
+            (None, Some(AnyInterstitial::InterstitialLimitedEngagements(ile))) => {
                 ile.limited_actions_policy.as_ref()
             }
             _ => None,
@@ -143,24 +165,15 @@ pub fn get_media_interstitial(sr: &SafetyResult) -> Option<&MediaInterstitial> {
     }
 }
 
-fn interstitial_reason_for_media_blur(
-    ti: &action::TweetInterstitial,
-) -> Option<action::InterstitialReason> {
-    let candidates = [
-        ti.interstitial.as_ref().and_then(|any| match any {
-            AnyInterstitial::Interstitial(i) => i.reason.as_ref(),
-            _ => None,
-        }),
-        ti.media_action.as_ref().and_then(|ma| match ma {
-            action::MediaAction::Interstitial(i) => i.reason.as_ref(),
-            _ => None,
-        }),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .find(|reason| blurred_image_interstitial_resnames(reason).is_some())
-        .cloned()
+fn has_media_blur_reason(ti: &action::TweetInterstitial) -> bool {
+    let is_blur = |i: &action::Interstitial| {
+        i.reason
+            .as_ref()
+            .and_then(blurred_image_interstitial_resnames)
+            .is_some()
+    };
+    matches!(&ti.interstitial, Some(AnyInterstitial::Interstitial(i)) if is_blur(i))
+        || matches!(&ti.media_action, Some(action::MediaAction::Interstitial(i)) if is_blur(i))
 }
 
 pub fn resolve_blurred_image_interstitial(
@@ -179,7 +192,7 @@ pub fn is_dropped_media_blur(reason: &FilteredReason) -> bool {
     get_media_interstitial(sr).is_none()
         && matches!(
             &sr.action,
-            Action::TweetInterstitial(ti) if interstitial_reason_for_media_blur(ti).is_some()
+            Action::TweetInterstitial(ti) if has_media_blur_reason(ti)
         )
 }
 
@@ -187,17 +200,11 @@ pub fn get_fosnr_limited_engagement_appealable_reason(
     reason: &FilteredReason,
 ) -> Option<&action::AppealableReason> {
     let sr = get_safety_result(reason)?;
-    match &sr.action {
-        Action::TweetInterstitial(ti) if ti.limited_engagements.is_some() => {
-            match ti
-                .limited_engagements
-                .as_ref()
-                .and_then(|le| le.reason.as_ref())
-            {
-                Some(action::LimitedEngagementReason::FosnrReason(ar)) => Some(ar),
-                _ => None,
-            }
-        }
+    let Action::TweetInterstitial(ti) = &sr.action else {
+        return None;
+    };
+    match ti.limited_engagements.as_ref()?.reason.as_ref()? {
+        action::LimitedEngagementReason::FosnrReason(ar) => Some(ar),
         _ => None,
     }
 }
@@ -213,39 +220,22 @@ pub fn is_tombstone(reason: &FilteredReason) -> bool {
     get_tombstone(reason).and_then(|t| t.reason).is_some()
 }
 
-pub fn is_drop_exclusive_tweet(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::ExclusiveTweet(true))
-    )
+macro_rules! drop_reason_predicate {
+    ($($fn_name:ident => $variant:ident),* $(,)?) => {
+        $(
+            pub fn $fn_name(reason: &FilteredReason) -> bool {
+                matches!(drop_reason(reason), Some(action::DropReason::$variant(true)))
+            }
+        )*
+    };
 }
 
-pub fn is_nsfw_viewer_is_underage(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::NsfwViewerIsUnderage(true))
-    )
-}
-
-pub fn is_nsfw_viewer_has_no_stated_age(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::NsfwViewerHasNoStatedAge(true))
-    )
-}
-
-pub fn is_nsfw_logged_out(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::NsfwLoggedOut(true))
-    )
-}
-
-pub fn is_drop_premium_tweet(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::PremiumTweet(true))
-    )
+drop_reason_predicate! {
+    is_drop_exclusive_tweet => ExclusiveTweet,
+    is_nsfw_viewer_is_underage => NsfwViewerIsUnderage,
+    is_nsfw_viewer_has_no_stated_age => NsfwViewerHasNoStatedAge,
+    is_nsfw_logged_out => NsfwLoggedOut,
+    is_drop_premium_tweet => PremiumTweet,
 }
 
 pub fn blurred_image_interstitial_resnames(
@@ -295,6 +285,9 @@ pub fn tombstone_resname_and_link(
         R::SENSITIVE_VIEWER_AGE_VERIFICATION => {
             ("tombstone.age_verification", links::AGE_ASSURANCE)
         }
+        R::UPDATE_APP_IOS => ("tombstone.update_ios", links::AGE_ASSURANCE),
+        R::UPDATE_APP_ANDROID => ("tombstone.update_android", links::AGE_ASSURANCE),
+        R::LOCAL_REGULATIONS => ("tombstone.local_regulations", links::NOTICES_ON_TWITTER),
         R::DEVELOPMENT_ONLY => ("tombstone.development_only", links::NOTICES_ON_TWITTER),
         R::UNSPECIFIED => ("tombstone.unavailable", links::NOTICES_ON_TWITTER),
         _ => return None,
@@ -369,6 +362,33 @@ mod tests {
                 None,
             )),
         )
+    }
+
+    #[test]
+    fn language_tags_match_case_insensitively_with_primary_and_english_fallback() {
+        for lang in ["pt", "PT", "pt-BR", "PT_br"] {
+            assert_eq!(
+                translate("learn_more_link", lang),
+                Some("Saiba mais"),
+                "{lang}"
+            );
+        }
+        assert_eq!(translate("learn_more_link", "zh-TW"), Some("了解更多"));
+        for lang in ["", "xx", "XX-YY"] {
+            assert_eq!(
+                translate("learn_more_link", lang),
+                Some("Learn more"),
+                "{lang}"
+            );
+        }
+        assert_eq!(translate("no_such_resname", "pt"), None);
+
+        for lang in ["ar", "AR", "ar-EG", "He", "ur", "UR-pk", "ckb"] {
+            assert!(is_rtl(lang), "{lang}");
+        }
+        for lang in ["en", "EN-gb", "", "xx"] {
+            assert!(!is_rtl(lang), "{lang}");
+        }
     }
 
     #[test]

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 X.AI Corp.
-from typing import Optional
-
 import jax.numpy as jnp
 
 from xai_configlib import configclass
@@ -12,12 +10,9 @@ from xrex.models.sharding_context import NamedShape
 @configclass
 class RecsysAttentionConfig(AttentionConfig):
     history_seq_len: int = 1024
+    candidate_seq_len: int = 128
     sequence_len: int = 1152
     num_user_prefix_tokens: int = 1
-
-    attn_grad_clip: float = 0.0
-    q_seg_ids_fn: Optional[str] = None
-    k_seg_ids_fn: Optional[str] = None
 
 
 class PallasRankerAttention(CustomAttention):
@@ -29,12 +24,13 @@ class PallasRankerAttention(CustomAttention):
             assert not self.config.causal, "Causal attention is not supported"
             assert self.config.key_size % 64 == 0, "key_size must be a multiple of 64"
 
-            from xrex.pallas import ranker_attention_fa3
             from xrex.utils.gpu import GpuArch, gpu_arch
 
             use_fa3 = gpu_arch() == GpuArch.H100 and str(self.config.fa_version) != "2"
 
             if use_fa3:
+                from xrex.pallas import ranker_attention_fa3
+
                 block_q = 64
                 block_kv = 64
                 assert q.shape[1] % (block_q * 2) == 0 and k.shape[1] % block_kv == 0, (
@@ -99,12 +95,13 @@ class PallasRankerAttentionInference(CustomAttention):
             assert not self.config.causal, "Causal attention is not supported"
             assert self.config.key_size % 64 == 0, "key_size must be a multiple of 64"
 
-            from xrex.pallas import ranker_attention_fa3
             from xrex.utils.gpu import GpuArch, gpu_arch
 
             use_h100_kernel = gpu_arch() == GpuArch.H100
 
             if use_h100_kernel:
+                from xrex.pallas import ranker_attention_fa3
+
                 block_q = 64
                 block_kv = 128
                 assert q.shape[1] % (block_q * 2) == 0 and k.shape[1] % block_kv == 0, (
@@ -198,19 +195,21 @@ class CutedslRankerAttention(CustomAttention):
     def sharded_custom_op_with_extra_args(self):
         assert isinstance(self.config, RecsysAttentionConfig)
         assert not self.config.causal, "CuTeDSL FA4 does not support causal attention"
-        assert self.config.attn_logit_cap <= 0, (
-            f"CuTeDSL FA4 does not support softcap (got attn_logit_cap={self.config.attn_logit_cap}). "
-            f"Use qk_norm=True instead."
-        )
-        assert self.config.qk_norm, "CuTeDSL FA4 requires qk_norm=True for stable training"
+        has_cap = self.config.attn_logit_cap > 0 and self.config.attn_logit_cap_method != "none"
         from xrex.utils.gpu import GpuArch, gpu_arch
 
         arch = gpu_arch()
-        assert arch in (GpuArch.GB200, GpuArch.GB300), (
-            f"CuTeDSL FA4 requires GB200 or GB300 (got {arch})"
+        assert arch in (GpuArch.A100, GpuArch.H100, GpuArch.GB200, GpuArch.GB300), (
+            f"CuTeDSL ranker attention requires A100, H100, GB200 or GB300 (got {arch})"
+        )
+        assert not (has_cap and arch == GpuArch.A100), (
+            "CuTeDSL FA4 attn_logit_cap is SM90/SM100 only (SM80 rejects score_mod with block "
+            "sparsity); use qk_norm=True with attn_logit_cap=-1 on A100"
         )
         config = self.config
         sm_scale = self.scale_config.attn_output_scale(self.config.key_size)
+        cap = config.attn_logit_cap if has_cap else -1.0
+        cap_method = config.attn_logit_cap_method
 
         from xrex.cutedsl.ranker_attention_fa4 import (
             build_dense_block_sparse_layout,
@@ -218,11 +217,27 @@ class CutedslRankerAttention(CustomAttention):
         )
 
         def sharded_mha(q, k, v, segment_ids, segment_ids_k, temp):
-            del segment_ids, segment_ids_k, temp
-            batch_size, seq_len, num_q_heads, _ = q.shape
+            del segment_ids_k, temp
+            _, seq_len, num_q_heads, _ = q.shape
             hist_len = config.num_user_prefix_tokens + config.history_seq_len
-            bs_layout = build_dense_block_sparse_layout(batch_size, seq_len, hist_len, num_q_heads)
-            return ranker_attention_fa4(q, k, v, sm_scale, bs_layout), None
+            hist_valid_len = jnp.sum(segment_ids[:, :hist_len] == 1, axis=-1, dtype=jnp.int32)
+            fwd_bs, bwd_bs, valid_upper, valid_lower = build_dense_block_sparse_layout(
+                seq_len, hist_len, num_q_heads, hist_valid_len
+            )
+            return (
+                ranker_attention_fa4(
+                    q,
+                    k,
+                    v,
+                    sm_scale,
+                    (fwd_bs, bwd_bs),
+                    valid_block_upper=valid_upper,
+                    valid_block_lower=valid_lower,
+                    cap=cap,
+                    cap_method=cap_method,
+                ),
+                None,
+            )
 
         return sharded_mha, ()
 
@@ -231,20 +246,30 @@ class CutedslRankerVarlenAttention(CustomAttention):
     def sharded_custom_op_with_extra_args(self, **kwargs):
         assert isinstance(self.config, RecsysAttentionConfig)
         assert not self.config.causal, "CuTeDSL FA4 does not support causal attention"
-        assert self.config.attn_logit_cap <= 0, (
-            f"CuTeDSL FA4 does not support softcap (got attn_logit_cap={self.config.attn_logit_cap}). "
-            f"Use qk_norm=True instead."
+        has_cap = self.config.attn_logit_cap > 0 and self.config.attn_logit_cap_method != "none"
+        assert self.config.qk_norm or has_cap, (
+            "CuTeDSL FA4 needs logit stabilisation: qk_norm=True or attn_logit_cap > 0"
         )
-        assert self.config.qk_norm, "CuTeDSL FA4 requires qk_norm=True for stable training"
         from xrex.utils.gpu import GpuArch, gpu_arch
 
         arch = gpu_arch()
-        assert arch in (GpuArch.GB200, GpuArch.GB300), (
-            f"CuTeDSL FA4 requires GB200 or GB300 (got {arch})"
+        assert arch in (GpuArch.A100, GpuArch.H100, GpuArch.GB200, GpuArch.GB300), (
+            f"CuTeDSL ranker varlen attention requires A100, H100, GB200 or GB300 (got {arch})"
+        )
+        assert not (has_cap and arch == GpuArch.A100), (
+            "CuTeDSL FA4 attn_logit_cap is SM90/SM100 only (SM80 rejects score_mod with block "
+            "sparsity); use qk_norm=True with attn_logit_cap=-1 on A100"
         )
         sm_scale = self.scale_config.attn_output_scale(self.config.key_size)
+        cap = self.config.attn_logit_cap if has_cap else -1.0
+        cap_method = self.config.attn_logit_cap_method
 
-        from xrex.cutedsl.ranker_attention_varlen_fa4 import ranker_attention_varlen_fa4
+        from xrex.cutedsl.ranker_attention_varlen_candidate_packed_fa4 import (
+            ranker_attention_varlen_candidate_packed_fa4,
+        )
+        from xrex.cutedsl.ranker_attention_varlen_fa4 import (
+            ranker_attention_varlen_fa4,
+        )
 
         def sharded_mha(
             q,
@@ -265,6 +290,9 @@ class CutedslRankerVarlenAttention(CustomAttention):
             bsp_bwd_full_idx,
             bsp_bwd_diag_cnt,
             bsp_bwd_diag_idx,
+            bsp_valid_block_upper,
+            bsp_valid_block_lower,
+            *candidate_region_args,
         ):
             del segment_ids, segment_ids_k, temp
             fwd_bs = (
@@ -283,16 +311,39 @@ class CutedslRankerVarlenAttention(CustomAttention):
                 bsp_bwd_diag_cnt,
                 bsp_bwd_diag_idx,
             )
-            return (
-                ranker_attention_varlen_fa4(
+            if candidate_region_args:
+                assert cap <= 0, (
+                    "attn_logit_cap is not supported with seqpack_candidate_packing=True"
+                )
+                candidate_cu_seqlens, candidate_token_to_slot, key_starts, key_counts = (
+                    candidate_region_args
+                )
+                attn_out = ranker_attention_varlen_candidate_packed_fa4(
+                    q,
+                    k,
+                    v,
+                    sm_scale,
+                    (fwd_bs, bwd_bs),
+                    bsp_valid_block_upper,
+                    bsp_valid_block_lower,
+                    candidate_cu_seqlens[0],
+                    key_starts[0],
+                    key_counts[0],
+                    history_region_len=q.shape[1] - candidate_token_to_slot.shape[-1],
+                )
+            else:
+                attn_out = ranker_attention_varlen_fa4(
                     q,
                     k,
                     v,
                     sm_scale,
                     block_sparse_layout=(fwd_bs, bwd_bs),
-                ),
-                None,
-            )
+                    valid_block_upper=bsp_valid_block_upper,
+                    valid_block_lower=bsp_valid_block_lower,
+                    cap=cap,
+                    cap_method=cap_method,
+                )
+            return attn_out, None
 
         def _rep(s):
             return NamedShape(s, ("batch_attn",) + tuple("replicated" for _ in s[1:]))
@@ -310,6 +361,119 @@ class CutedslRankerVarlenAttention(CustomAttention):
             "bsp_bwd_full_idx",
             "bsp_bwd_diag_cnt",
             "bsp_bwd_diag_idx",
+            "bsp_valid_block_upper",
+            "bsp_valid_block_lower",
         )
         extras = tuple((name, _rep) for name in bsp_names)
+        if kwargs.get("candidate_cu_seqlens") is not None:
+            extras += tuple(
+                (name, _rep)
+                for name in (
+                    "candidate_cu_seqlens",
+                    "candidate_token_to_slot",
+                    "candidate_key_starts",
+                    "candidate_key_counts",
+                )
+            )
+        return sharded_mha, extras
+
+
+class CutedslRankerCandidateOnlyAttention(CustomAttention):
+    def sharded_custom_op_with_extra_args(self, **kwargs):
+        assert isinstance(self.config, RecsysAttentionConfig)
+        assert not (
+            self.config.attn_logit_cap > 0 and self.config.attn_logit_cap_method != "none"
+        ), (
+            "The candidate-only kernel has no logit cap. Set candidate_only_attn_impl=None to run "
+            "the candidate-only layers with attn_logit_cap."
+        )
+        sm_scale = self.scale_config.attn_output_scale(self.config.key_size)
+
+        from xrex.cutedsl.ranker_attention_candidate_only_fa4 import (
+            ranker_attention_candidate_only_fa4,
+            ranker_attention_varlen_candidate_only_fa4,
+        )
+
+        has_user_rows = kwargs.get("user_key_starts") is not None
+
+        def sharded_mha(
+            q,
+            k,
+            v,
+            segment_ids,
+            segment_ids_k,
+            temp,
+            candidate_keys,
+            candidate_values,
+            *candidate_region_args,
+        ):
+            del segment_ids_k, temp
+            if candidate_region_args:
+                assert q.shape[0] == 1, "Seqpack varlen attention expects one packed row per shard."
+                if has_user_rows:
+                    (
+                        q,
+                        k,
+                        v,
+                        own_k,
+                        own_v,
+                        cu_seqlens,
+                        key_starts,
+                        key_counts,
+                        user_key_starts,
+                        user_key_counts,
+                    ) = (
+                        x[0]
+                        for x in (q, k, v, candidate_keys, candidate_values, *candidate_region_args)
+                    )
+                    num_users = user_key_counts.shape[0]
+                    region = q.shape[0] - num_users
+                    region_out = ranker_attention_varlen_candidate_only_fa4(
+                        q[:region],
+                        k,
+                        v,
+                        own_k[:region],
+                        own_v[:region],
+                        cu_seqlens,
+                        key_starts,
+                        key_counts,
+                        sm_scale,
+                    )
+                    user_out = ranker_attention_varlen_candidate_only_fa4(
+                        q[region:],
+                        k,
+                        v,
+                        own_k[region:],
+                        own_v[region:],
+                        jnp.arange(num_users + 1, dtype=jnp.int32),
+                        user_key_starts,
+                        user_key_counts,
+                        sm_scale,
+                    )
+                    return jnp.concatenate([region_out, user_out])[None], None
+                row_args = (
+                    x[0]
+                    for x in (q, k, v, candidate_keys, candidate_values, *candidate_region_args)
+                )
+                return ranker_attention_varlen_candidate_only_fa4(*row_args, sm_scale)[None], None
+            history_lengths = jnp.sum(segment_ids[:, : k.shape[1]] == 1, axis=-1, dtype=jnp.int32)
+            output = ranker_attention_candidate_only_fa4(
+                q, k, v, candidate_keys, candidate_values, history_lengths, sm_scale
+            )
+            return output, None
+
+        def _kv_heads(s):
+            return NamedShape(s, ("batch_attn", "replicated", "kv_head", "hidden"))
+
+        def _rep(s):
+            return NamedShape(s, ("batch_attn",) + tuple("replicated" for _ in s[1:]))
+
+        extras = (("candidate_keys", _kv_heads), ("candidate_values", _kv_heads))
+        if kwargs.get("candidate_cu_seqlens") is not None:
+            extras += tuple(
+                (name, _rep)
+                for name in ("candidate_cu_seqlens", "candidate_key_starts", "candidate_key_counts")
+            )
+        if has_user_rows:
+            extras += (("user_key_starts", _rep), ("user_key_counts", _rep))
         return sharded_mha, extras

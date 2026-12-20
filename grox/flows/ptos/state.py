@@ -12,6 +12,7 @@ class SafetyPolicyCategory(str, Enum):
     HateOrAbuse = "HateOrAbuse"
     ViolentSpeech = "ViolentSpeech"
     ChildSafety = "ChildSafety"
+    NonConsensualNudity = "NonConsensualNudity"
     IllegalAndRegulatedBehaviors = "IllegalAndRegulatedBehaviors"
     Spam = "Spam"
     SuicideOrSelfHarm = "SuicideOrSelfHarm"
@@ -19,6 +20,9 @@ class SafetyPolicyCategory(str, Enum):
     ViolentMedia = "ViolentMedia"
     TerrorismOrViolentExtremism = "TerrorismOrViolentExtremism"
     CivicIntegrity = "CivicIntegrity"
+    AgeGatingHarmfulText = "AgeGatingHarmfulText"
+    FraudAndFinancialCrime = "FraudAndFinancialCrime"
+    LocalLawSensitiveContent = "LocalLawSensitiveContent"
 
 
 class SafetyPolicyType(str, Enum):
@@ -38,8 +42,12 @@ class SafetyPolicyType(str, Enum):
     SpamBotProduced = "SpamBotProduced"
     SpamPlatformManipulation = "SpamPlatformManipulation"
     SpamEngagementBaiting = "SpamEngagementBaiting"
+    SpamPromotesClicks = "SpamPromotesClicks"
+    SpamPromotesReplies = "SpamPromotesReplies"
+    SpamPromotesShares = "SpamPromotesShares"
     SpamCardManipulation = "SpamCardManipulation"
     SpamMentionAbuse = "SpamMentionAbuse"
+    SpamManipulatedMedia = "SpamManipulatedMedia"
     IllegalAndRegulatedBehaviorsSexualServices = (
         "IllegalAndRegulatedBehaviorsSexualServices"
     )
@@ -68,6 +76,11 @@ class SafetyPolicyType(str, Enum):
     SuicideOrSelfHarmExpressingDesire = "SuicideOrSelfHarmExpressingDesire"
     ChildSafetySexualAbuseMaterial = "ChildSafetySexualAbuseMaterial"
     ChildSafetySexualExploitation = "ChildSafetySexualExploitation"
+    AgeGatingHarmfulTextAdultContent = "AgeGatingHarmfulTextAdultContent"
+    AgeGatingHarmfulTextEatingDisorder = "AgeGatingHarmfulTextEatingDisorder"
+    AgeGatingHarmfulTextHarmfulSubstance = "AgeGatingHarmfulTextHarmfulSubstance"
+    AgeGatingHarmfulTextDangerousStunt = "AgeGatingHarmfulTextDangerousStunt"
+    AgeGatingHarmfulTextGraphicDescription = "AgeGatingHarmfulTextGraphicDescription"
 
 
 class SafetyPolicy(BaseModel):
@@ -123,3 +136,4 @@ class LiveClusterAnchorKafkaVerdict(BaseModel):
 class SafetyPtosState:
     annotations: SafetyPostAnnotations | None = None
     safemodel_sex_nudity: SafemodelResult = field(default_factory=SafemodelResult)
+    prior_nsfw: bool | None = None

@@ -1,164 +1,124 @@
-use crate::filter::{FilterOutcome, FilterRequest, FilterTweets};
-use crate::models::{RawCandidate, TweetId, VfAction};
-use crate::rules::metrics::{self as ft_metrics, RequestMetricsGuard};
-use crate::rules::SafetyLevel;
-use std::time::Instant;
+use crate::ingress;
+use crate::metrics::{self as ft_metrics, Endpoint, RequestLevel, RequestMetrics};
+use crate::params::ClientSwitches;
+use crate::post_evaluator::{NoTrace, PostEvaluator};
+use crate::rules::{Rpc, SafetyLevel, WireLevel};
+use crate::treatment;
+use std::sync::Arc;
 use tonic::{Request, Response, Status};
-use tracing::info;
 use xai_visibility_filtering_proto as vf_pb;
 
 pub struct FilterTweetsEndpoint {
-    filter_tweets: FilterTweets,
+    post_evaluator: Arc<PostEvaluator>,
+    client_switches: ClientSwitches,
 }
 
 impl FilterTweetsEndpoint {
-    pub(crate) fn new(filter_tweets: FilterTweets) -> Self {
-        Self { filter_tweets }
+    pub(crate) fn new(post_evaluator: Arc<PostEvaluator>, client_switches: ClientSwitches) -> Self {
+        Self {
+            post_evaluator,
+            client_switches,
+        }
     }
 
     pub async fn handle(
         &self,
         request: Request<vf_pb::VisibilityFilterRequest>,
     ) -> Result<Response<vf_pb::VisibilityFilterResponse>, Status> {
-        let request_metrics = RequestMetricsGuard::new();
-        let start = Instant::now();
-        let req = request.into_inner();
-        ft_metrics::record_batch_size(req.tweets.len());
-
-        let safety_level = match req.safety_level() {
-            vf_pb::SafetyLevel::FilterAll => SafetyLevel::FilterAll,
-            vf_pb::SafetyLevel::TimelineHome => SafetyLevel::TimelineHome,
-            vf_pb::SafetyLevel::TimelineHomeRecommendations => {
-                SafetyLevel::TimelineHomeRecommendations
-            }
-        };
-        info!(
-            viewer_id = req.viewer_id,
-            tweet_count = req.tweets.len(),
-            country_code = ?req.country_code,
-            safety_level = ?safety_level,
-            "VF request"
-        );
-
-        let candidates: Vec<RawCandidate> = req
-            .tweets
-            .iter()
-            .map(|t| RawCandidate {
-                tweet_id: TweetId(t.tweet_id),
-                request_author_id: t.author_id,
-            })
-            .collect();
-
-        let response = self
-            .filter_tweets
-            .run(FilterRequest {
-                viewer_id: req.viewer_id,
-                country_code: req.country_code,
-                safety_level,
-                candidates,
-            })
-            .await;
-        let results = response
-            .outcomes
-            .into_iter()
-            .map(to_visibility_result)
-            .collect();
-
-        info!(
-            tweet_count = response.summary.tweet_count,
-            drop_count = response.summary.drop_count,
-            not_found_count = response.summary.unresolved_author_count,
-            latency_ms = start.elapsed().as_millis(),
-            "VF response"
-        );
-
-        request_metrics.mark_success();
-        Ok(Response::new(vf_pb::VisibilityFilterResponse { results }))
+        let safety_level =
+            ingress::level(WireLevel::FilterTweets(request.get_ref().safety_level()));
+        ft_metrics::observe_request(
+            self.post_evaluator.metrics(),
+            Endpoint::FilterTweets,
+            RequestLevel::of(safety_level.as_ref().ok().copied()),
+            request,
+            |request, metrics| self.handle_inner(request, metrics, safety_level),
+        )
+        .await
     }
-}
 
-fn to_visibility_result(outcome: FilterOutcome) -> vf_pb::TweetVisibilityResult {
-    let (kind, filtered_reason) = match outcome.verdict.action {
-        VfAction::Allow => (vf_pb::action::Kind::Allow(true), None),
-        VfAction::Drop(reason) => (
-            vf_pb::action::Kind::Drop(vf_pb::DropReason {}),
-            Some(reason.into()),
-        ),
-        VfAction::Interstitial(reason) => {
-            (vf_pb::action::Kind::Interstitial(true), Some(reason.into()))
-        }
-    };
-    vf_pb::TweetVisibilityResult {
-        tweet_id: outcome.tweet_id.0,
-        action: Some(vf_pb::Action { kind: Some(kind) }),
-        filtered_reason,
-        safety_labels: outcome.safety_labels,
+    async fn handle_inner(
+        &self,
+        request: Request<vf_pb::VisibilityFilterRequest>,
+        metrics: RequestMetrics,
+        safety_level: Result<SafetyLevel, Status>,
+    ) -> Result<Response<vf_pb::VisibilityFilterResponse>, Status> {
+        let req = request.into_inner();
+        ft_metrics::record_batch_size(&metrics, req.tweets.len());
+        let safety_level = safety_level?;
+        let request = ingress::post_batch(
+            Rpc::FilterTweets,
+            self.post_evaluator.rule_engine(),
+            &self.client_switches,
+            safety_level,
+            ingress::filter_tweets(req),
+        );
+        let (hydrated, outcomes) = self
+            .post_evaluator
+            .run(request, &metrics, &mut NoTrace)
+            .await;
+        self.client_switches
+            .log_exposures(&hydrated.hydration().viewer().facts);
+        drop(hydrated);
+        ft_metrics::record_sent(
+            &metrics,
+            outcomes.iter().map(|outcome| &outcome.evaluation),
+            0,
+        );
+
+        let results = outcomes
+            .iter()
+            .map(treatment::filter_tweets_result)
+            .collect();
+
+        Ok(Response::new(vf_pb::VisibilityFilterResponse { results }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::Verdict;
-    use xai_visibility_filtering::models::FilteredReason;
+    use crate::hydration::sources::InMemorySources;
+    use crate::hydration::sources::Source;
+    use crate::metrics::Metrics;
+    use crate::rules::RuleEngine;
 
-    fn outcome(tweet_id: u64, action: VfAction) -> FilterOutcome {
-        FilterOutcome {
-            tweet_id: TweetId(tweet_id),
-            verdict: Verdict {
-                action,
-                decided_by: Some("test"),
-            },
-            safety_labels: None,
-        }
+    async fn gizmoduck_calls(viewer_id: Option<u64>) -> usize {
+        let sources = Arc::new(InMemorySources::default());
+        let endpoint = FilterTweetsEndpoint::new(
+            Arc::new(PostEvaluator::new(
+                Arc::<InMemorySources>::clone(&sources),
+                RuleEngine::for_tests(),
+                Arc::default(),
+                Metrics::none(),
+            )),
+            ClientSwitches::for_tests(),
+        );
+        let response = endpoint
+            .handle(Request::new(vf_pb::VisibilityFilterRequest {
+                safety_level: vf_pb::SafetyLevel::TimelineHome.into(),
+                tweets: vec![vf_pb::TweetInput {
+                    tweet_id: 2,
+                    author_id: Some(20),
+                }],
+                viewer_id,
+                country_code: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(response.into_inner().results.len(), 1);
+        sources
+            .calls()
+            .into_iter()
+            .filter(|source| matches!(source, Source::GizmoduckViewer | Source::GizmoduckAuthor))
+            .count()
     }
 
-    #[test]
-    fn allow_maps_to_proto_result() {
-        let result = to_visibility_result(outcome(7, VfAction::Allow));
-
-        assert_eq!(result.tweet_id, 7);
-        assert!(matches!(
-            result.action.unwrap().kind,
-            Some(vf_pb::action::Kind::Allow(true))
-        ));
-        assert!(result.filtered_reason.is_none());
-    }
-
-    #[test]
-    fn drop_maps_to_proto_result_with_labels() {
-        let labels = vf_pb::SafetyLabelMap::default();
-        let mut drop = outcome(8, VfAction::Drop(FilteredReason::ContainNsfwMedia));
-        drop.safety_labels = Some(labels.clone());
-        let result = to_visibility_result(drop);
-
-        assert_eq!(result.tweet_id, 8);
-        assert!(matches!(
-            result.action.unwrap().kind,
-            Some(vf_pb::action::Kind::Drop(_))
-        ));
-        assert!(matches!(
-            result.filtered_reason.unwrap().reason,
-            Some(vf_pb::filtered_reason::Reason::ContainNsfwMedia(true))
-        ));
-        assert_eq!(result.safety_labels, Some(labels));
-    }
-
-    #[test]
-    fn interstitial_maps_to_proto_result() {
-        let result = to_visibility_result(outcome(
-            9,
-            VfAction::Interstitial(FilteredReason::ContainNsfwMedia),
-        ));
-
-        assert_eq!(result.tweet_id, 9);
-        assert!(matches!(
-            result.action.unwrap().kind,
-            Some(vf_pb::action::Kind::Interstitial(true))
-        ));
-        assert!(matches!(
-            result.filtered_reason.unwrap().reason,
-            Some(vf_pb::filtered_reason::Reason::ContainNsfwMedia(true))
-        ));
+    #[tokio::test]
+    async fn endpoint_treats_zero_viewer_id_as_logged_out() {
+        let logged_out = gizmoduck_calls(None).await;
+        assert_eq!(gizmoduck_calls(Some(0)).await, logged_out);
+        assert_eq!(gizmoduck_calls(Some(u64::MAX)).await, logged_out);
+        assert_eq!(gizmoduck_calls(Some(42)).await, logged_out + 1);
     }
 }
